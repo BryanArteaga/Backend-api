@@ -180,7 +180,7 @@ HTTP 200
 
 ### 5.2 Puerto de PostgreSQL no expuesto
 
-Primero se comprueba que el contenedor de PostgreSQL no tiene ningún puerto del anfitrión:
+PostgreSQL no tiene ningún puerto publicado en el anfitrión:
 
 ```bash
 $ id=$(docker compose -f infra/docker-compose.yml ps -q postgres)
@@ -188,33 +188,52 @@ $ docker inspect -f '{{json .HostConfig.PortBindings}}' "$id"
 {}
 ```
 
-El anfitrión tiene un PostgreSQL local escuchando solo en `127.0.0.1:5432`, ajeno a esta práctica. Por eso una prueba a `localhost:5432` daría un falso positivo:
+Tampoco está conectado a la red `edge`, que es la que usa el cliente para llegar al proxy:
 
 ```bash
-$ ss -ltnp 'sport = :5432'
-State  Recv-Q Send-Q Local Address:Port Peer Address:Port Process
-LISTEN 0      200        127.0.0.1:5432      0.0.0.0:*
-LISTEN 0      200            [::1]:5432         [::]:*
+$ id=$(docker compose -f infra/docker-compose.yml ps -q postgres)
+$ docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$id"
+is803-4-3_interna
 ```
 
-Para probar el puerto del compose desde un cliente real se usó un contenedor `curlimages/curl` en la red `edge`, apuntando al gateway del anfitrión:
+La comprobación se hace desde un contenedor `curlimages/curl` conectado únicamente a la red `edge`, contra el nombre de servicio y el puerto interno de PostgreSQL:
 
 ```bash
 $ docker run --rm --network is803-4-3_edge \
-    --add-host host.docker.internal:host-gateway \
     curlimages/curl:8.10.1 -v --connect-timeout 3 \
-    telnet://host.docker.internal:5432
-* Host host.docker.internal:5432 was resolved.
-* IPv6: (none)
-* IPv4: 172.17.0.1
-*   Trying 172.17.0.1:5432...
-* connect to 172.17.0.1 port 5432 from 172.20.0.3 port 34860 failed: Connection refused
-* Failed to connect to host.docker.internal port 5432 after 0 ms: Could not connect to server
-* closing connection #0
-curl: (7) Failed to connect to host.docker.internal port 5432 after 0 ms: Could not connect to server
+    telnet://postgres:5432
+* Could not resolve host: postgres
+* shutting down connection #0
+curl: (6) Could not resolve host: postgres
 ```
 
-El mismo cliente auxiliar sí puede llegar al proxy por el nombre de servicio de la red `edge`:
+El nombre `postgres` no resuelve desde `edge` porque el servicio solo está conectado a `interna`. Aunque se use la IP interna, la conexión tampoco llega: las redes de Compose están aisladas y no existe ruta entre `edge` e `interna`.
+
+```bash
+$ ip=$(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+    "$(docker compose -f infra/docker-compose.yml ps -q postgres)")
+$ echo "$ip"
+172.19.0.3
+
+$ docker run --rm --network is803-4-3_edge \
+    curlimages/curl:8.10.1 -v --connect-timeout 3 \
+    telnet://172.19.0.3:5432
+*   Trying 172.19.0.3:5432...
+* ipv4 connect timeout after 3000ms, move on!
+* Failed to connect to 172.19.0.3 port 5432 after 3002 ms: Timeout was reached
+* closing connection #0
+curl: (28) Failed to connect to 172.19.0.3 port 5432 after 3002 ms: Timeout was reached
+```
+
+Desde la red interna el backend sí conecta con PostgreSQL, lo que confirma que el servicio está sano y que la restricción es de exposición:
+
+```bash
+$ docker compose -f infra/docker-compose.yml exec backend \
+    php -r '$c=@fsockopen("postgres",5432,$e,$s,3); echo $c?"conecta postgres:5432\n":"falla $e $s\n";'
+conecta postgres:5432
+```
+
+El mismo cliente auxiliar sí llega al proxy porque `proxy` es el único servicio conectado a `edge`:
 
 ```bash
 $ docker run --rm --network is803-4-3_edge \
@@ -223,7 +242,9 @@ $ docker run --rm --network is803-4-3_edge \
 HTTP 200
 ```
 
-[CAPTURA: `docker inspect` sin puertos para PostgreSQL y cliente `curl` con `Connection refused` al 5432]
+La restricción viene de dos causas que se suman: PostgreSQL no publica ningún puerto al anfitrión y no está conectado a la red `edge`. Por eso desde fuera de `interna` no hay nombre resoluble ni ruta hasta el contenedor, y el puerto `5432` queda inaccesible desde el cliente.
+
+[CAPTURA: `docker inspect` sin puertos para PostgreSQL, `curl` sin resolución de `postgres` en edge y timeout contra la IP interna]
 
 ### 5.3 Backend no accesible directamente desde el anfitrión
 
@@ -386,11 +407,10 @@ curl -i http://localhost:18080/api/health
 # 6. Backend no publicado
 curl -i --connect-timeout 3 http://127.0.0.1:8000/api/health
 
-# 7. PostgreSQL no publicado desde un cliente en edge
+# 7. PostgreSQL no publicado ni conectado a edge
 docker run --rm --network is803-4-3_edge \
-  --add-host host.docker.internal:host-gateway \
   curlimages/curl:8.10.1 -v --connect-timeout 3 \
-  telnet://host.docker.internal:5432
+  telnet://postgres:5432
 
 # 8. Puertos publicados
 docker compose -f infra/docker-compose.yml ps

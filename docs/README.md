@@ -208,19 +208,16 @@ curl -i http://localhost:18080/api/health
 # Restringido: el backend no está publicado en 8000.
 curl -i --connect-timeout 3 http://127.0.0.1:8000/api/health
 
-# Restringido: el puerto de PostgreSQL no está publicado.
-# Se usa un cliente curl en la red edge porque el anfitrión tiene su propio
-# PostgreSQL escuchando en 127.0.0.1:5432, ajeno a esta práctica.
+# Restringido: PostgreSQL no está publicado ni conectado a la red edge.
 docker run --rm --network is803-4-3_edge \
-  --add-host host.docker.internal:host-gateway \
   curlimages/curl:8.10.1 -v --connect-timeout 3 \
-  telnet://host.docker.internal:5432
+  telnet://postgres:5432
 
 # Puertos publicados por el compose.
 docker compose -f infra/docker-compose.yml ps
 ```
 
-La consulta directa a `127.0.0.1:8000` falla con código 7. La consulta al puerto `5432` desde el cliente auxiliar falla con `Connection refused`. El `docker compose ps` muestra que solo el proxy tiene un mapeo de puertos.
+La consulta directa a `127.0.0.1:8000` falla con código 7. La consulta a `postgres:5432` desde el cliente en `edge` falla con código 6 porque el nombre no resuelve en esa red; contra la IP interna falla con código 28 por timeout, ya que no hay ruta entre `edge` e `interna`. El `docker compose ps` muestra que solo el proxy tiene un mapeo de puertos.
 
 ### 7.5 Caso de fallo controlado
 
@@ -239,12 +236,13 @@ Con el backend detenido, NGINX respondió `HTTP/1.1 504 Gateway Time-out`. Al le
 
 - **Solo el proxy se publica.** Es el único punto de entrada y reduce la superficie expuesta. Backend, PostgreSQL y archivos quedan en la red interna.
 - **Dos redes.** `interna` aísla los servicios de datos; `edge` permite que el proxy reciba tráfico del anfitrión. El proxy es el único servicio conectado a ambas.
-- **Cliente en el anfitrión.** Es la forma más clara de probar `localhost` y los puertos publicados. Para la prueba del puerto de PostgreSQL se usó un contenedor `curlimages/curl` en `edge`, porque el anfitrión ya tiene un PostgreSQL local en `127.0.0.1:5432` que daría un falso positivo.
+- **Cliente en el anfitrión.** Es la forma más clara de probar `localhost` y los puertos publicados. Para la prueba de PostgreSQL se usó un contenedor `curlimages/curl` en la red `edge`, de modo que la comprobación sale desde fuera de `interna`, que es la condición real del cliente, sin el falso positivo del PostgreSQL local del anfitrión en `127.0.0.1:5432`.
 - **Backend reutilizado.** Se usa el `Dockerfile` de la práctica anterior, que ya instala `pdo_pgsql`, Composer y el servidor de laboratorio. No se duplicó una imagen distinta.
 - **PostgreSQL con volumen.** `postgres_data` evita perder la base al recrear el contenedor. No se publica el puerto.
 - **Servidor de archivos interno.** NGINX sirve `infra/files/` y se resuelve como `archivos:80`; no tiene puerto en el anfitrión.
 - **Puerto del proxy.** Se mantiene `listen 8080` dentro del contenedor y se publica en `18080` por el conflicto del entorno. Es el único cambio respecto al puerto pedido y está aislado en `PROXY_PORT`.
 - **Health estático.** `/api/health` no depende de PostgreSQL para responder; esto permite distinguir la disponibilidad del proceso HTTP de la disponibilidad de la base. La conexión a la base se verificó con `db:show`.
+- **504 en vez de 502.** Al detener el backend, NGINX devolvió `504 Gateway Time-out` y no `502 Bad Gateway`. El 502 corresponde a un rechazo activo del upstream (RST) o a una respuesta inválida; el 504, a que el upstream no responde dentro de `proxy_connect_timeout`. Al detener el contenedor, el nombre `backend` seguía resolviendo a su IP y los paquetes se descartaban sin RST, así que NGINX agotó los 5 s de `proxy_connect_timeout` y devolvió 504. Ambos son fallos de gateway y demuestran la misma dependencia del backend.
 
 ## 9. Dependencia crítica
 
@@ -255,8 +253,7 @@ PostgreSQL es una dependencia crítica para las rutas que usan la base de datos,
 ## 10. Dificultades encontradas
 
 - El puerto `8080` del anfitrión estaba ocupado por un contenedor ajeno. Se resolvió publicando el proxy en `18080` sin detener ese contenedor; NGINX conserva `listen 8080` dentro de la red.
-- El anfitrión tiene un PostgreSQL local escuchando en `127.0.0.1:5432`. Una prueba con `curl` a `localhost:5432` daría un falso positivo, así que la restricción se comprobó con `docker inspect` y con un cliente `curlimages/curl` en la red `edge` contra el gateway del anfitrión.
-- Al detener el backend, NGINX devolvió `504 Gateway Time-out` en lugar del `502` del ejemplo de la guía. Se documenta la salida real observada; sigue siendo un fallo de gateway y demuestra la dependencia.
+- El anfitrión tiene un PostgreSQL local escuchando en `127.0.0.1:5432`, ajeno a esta práctica, así que una prueba a `localhost:5432` daría un falso positivo. La restricción se comprobó desde la red `edge`: el nombre `postgres` no resuelve y la IP interna no responde, mientras el backend sí conecta por la red `interna`.
 - El backend se construye con contexto en la raíz del repositorio; se añadió `infra/` a `.dockerignore` para no copiar el compose ni los archivos de ejemplo dentro de la imagen.
 - NGINX resuelve `backend` al cargar la configuración. Detener y arrancar el mismo contenedor conserva la IP; si el contenedor se recrea, hay que recargar o reiniciar el proxy para que resuelva el nombre de nuevo.
 
@@ -275,7 +272,7 @@ PostgreSQL es una dependencia crítica para las rutas que usan la base de datos,
 | Recarga de NGINX | Sección 7.3 y evidencias. |
 | `/api/health` por el proxy | Sección 7.3; HTTP 200 y cuerpo exacto. |
 | Acceso permitido al backend | Sección 7.4; 200 por el proxy. |
-| Puerto de PostgreSQL restringido | Sección 7.4; sin mapeo y `Connection refused` desde el cliente auxiliar. |
+| Puerto de PostgreSQL restringido | Sección 7.4; sin publicación, `postgres` no resuelve en `edge` y la IP interna no tiene ruta. |
 | Backend no accesible directo | Sección 7.4; código 7 en `127.0.0.1:8000`. |
 | Puertos publicados en `compose ps` | Sección 7.4 y evidencias. |
 | Caso de fallo controlado | Sección 7.5 y evidencias. |
