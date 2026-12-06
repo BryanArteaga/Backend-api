@@ -124,6 +124,8 @@ La plantilla versionada es `infra/.env.example`, con valores ficticios. El archi
 
 Requisitos: Docker con Compose v2, conexión para construir la imagen y el puerto `18080` libre.
 
+Los pasos siguientes están en bash. Si usas fish, la única línea que cambia es la primera, que queda como `cd (git rev-parse --show-toplevel)`; el resto de comandos es idéntico.
+
 ```bash
 cd "$(git rev-parse --show-toplevel)"
 

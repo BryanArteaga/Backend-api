@@ -2,11 +2,21 @@
 
 Este archivo reúne los comandos exactos y las salidas observadas durante la práctica. No se generaron capturas de pantalla, PDF ni imágenes. Donde la guía pide una captura se deja una marca `[CAPTURA: ...]`.
 
-Todos los comandos se ejecutan desde la raíz del repositorio:
+Todos los comandos se ejecutan desde la raíz del repositorio.
+
+En bash:
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
 ```
+
+En fish:
+
+```fish
+cd (git rev-parse --show-toplevel)
+```
+
+Los comandos de Docker, NGINX y `curl` son iguales en ambos shells. Donde la sintaxis cambia se muestra el bloque en bash y su equivalente en fish. Las salidas observadas son las de la ejecución documentada y no cambian entre shells.
 
 ## 0. Entorno y cliente
 
@@ -76,6 +86,17 @@ $ for s in proxy backend postgres archivos; do
 /is803-4-3-postgres-1 is803-4-3_interna=172.19.0.3
 /is803-4-3-archivos-1 is803-4-3_interna=172.19.0.2
 ```
+
+Equivalente en fish:
+
+```fish
+for s in proxy backend postgres archivos
+    set id (docker compose -f infra/docker-compose.yml ps -q $s)
+    docker inspect -f '{{.Name}} {{range $k,$v := .NetworkSettings.Networks}}{{$k}}={{$v.IPAddress}} {{end}}' $id
+end
+```
+
+En fish el bucle termina con `end`, no con `do ... done`, y las variables se asignan con `set id (...)`, no con `id=$(...)`.
 
 [CAPTURA: `docker compose ps` con los cuatro servicios y el mapeo 18080->8080 del proxy]
 
@@ -188,12 +209,26 @@ $ docker inspect -f '{{json .HostConfig.PortBindings}}' "$id"
 {}
 ```
 
+En fish:
+
+```fish
+set id (docker compose -f infra/docker-compose.yml ps -q postgres)
+docker inspect -f '{{json .HostConfig.PortBindings}}' $id
+```
+
 Tampoco está conectado a la red `edge`, que es la que usa el cliente para llegar al proxy:
 
 ```bash
 $ id=$(docker compose -f infra/docker-compose.yml ps -q postgres)
 $ docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' "$id"
 is803-4-3_interna
+```
+
+En fish:
+
+```fish
+set id (docker compose -f infra/docker-compose.yml ps -q postgres)
+docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}} {{end}}' $id
 ```
 
 La comprobación se hace desde un contenedor `curlimages/curl` conectado únicamente a la red `edge`, contra el nombre de servicio y el puerto interno de PostgreSQL:
@@ -223,6 +258,14 @@ $ docker run --rm --network is803-4-3_edge \
 * Failed to connect to 172.19.0.3 port 5432 after 3002 ms: Timeout was reached
 * closing connection #0
 curl: (28) Failed to connect to 172.19.0.3 port 5432 after 3002 ms: Timeout was reached
+```
+
+En fish, la asignación de `ip` y el `echo` quedan así:
+
+```fish
+set ip (docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' \
+    (docker compose -f infra/docker-compose.yml ps -q postgres))
+echo $ip
 ```
 
 Desde la red interna el backend sí conecta con PostgreSQL, lo que confirma que el servicio está sano y que la restricción es de exposición:
@@ -385,6 +428,8 @@ docker compose -f infra/docker-compose.yml down -v
 ```
 
 ## 8. Repetición completa de las comprobaciones
+
+Este bloque usa solo `docker compose`, `docker`, `curl` y `sleep`, que funcionan igual en bash y en fish. Los bucles y asignaciones con sintaxis distinta ya se mostraron en las secciones anteriores.
 
 ```bash
 # 1. Estado
