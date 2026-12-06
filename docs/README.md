@@ -44,26 +44,8 @@ La aplicación se ejecutó fuera del contenedor con `php artisan serve` y dentro
 Primero se comprobó que el proyecto no tenía la ruta `/api/health`. Se agregó en `routes/api.php`, sin autenticación y con la forma exacta solicitada:
 
 ```php
-<?php
-
-use Illuminate\Http\Request;
-use Illuminate\Support\Facades\Route;
-
-// Verificación de salud usada por la práctica 4.1 (sin autenticación).
 Route::get('/health', function () {
     return response()->json(['status' => 'ok'], 200);
-});
-
-Route::get('/user', function (Request $request) {
-    return $request->user();
-})->middleware('auth:sanctum');
-
-Route::get('/estado', function() {
-    return response()->json([
-        'sucess' => true,
-        'message' => 'API funcionando corretamente',
-        'version' => '1.0'
-    ],200);
 });
 ```
 
@@ -214,7 +196,7 @@ En ejecución, las variables se pasan con `--env-file .env.docker`. Las principa
 | `DB_CONNECTION=sqlite` | Base autocontenida para el laboratorio. |
 | `DB_DATABASE=/app/database/database.sqlite` | Ruta interna de la base SQLite. |
 | `SESSION_DRIVER=file`, `CACHE_STORE=file` | Evitan que `/api/health` dependa de la base. |
-| `LOG_CHANNEL=stderr` | Los logs salen por la salida estándar del contenedor. |
+| `LOG_CHANNEL=stderr` | Laravel usa el canal `stderr` de `config/logging.php` (`php://stderr`); los logs se ven con `docker logs api-a`. |
 | `APP_INSTANCE=lab` | Marcador opcional; no altera la respuesta de `/api/health`. |
 
 `/api/health` no consulta la base de datos ni la sesión, así que responde aunque no exista el archivo SQLite. Esto es intencional para que la prueba de salud mida disponibilidad del proceso HTTP y no la configuración de persistencia.
@@ -230,7 +212,7 @@ En ejecución, las variables se pasan con `--env-file .env.docker`. Las principa
 | `tests`, `phpunit.xml` | La práctica no usa pruebas automatizadas y no se requieren en la imagen. |
 | `docs`, `README.md`, `.editorconfig`, `.npmrc` | Documentación y configuración de desarrollo; `.npmrc` podría contener configuración de registro. |
 | `public/build`, `public/hot` | Artefactos de compilación de Vite y archivo de recarga en caliente, propios del desarrollo. |
-| `storage/logs/*` | Logs de ejecución del anfitrión; no deben quedar dentro de la imagen. |
+| `storage/logs/*` | Logs locales del anfitrión; el contenedor usa `LOG_CHANNEL=stderr` y la imagen no debe incluir logs. |
 | `database/*.sqlite` | Bases de datos locales con posibles datos; los datos no se empaquetan. |
 | `bootstrap/cache/*.php` | Cachés generadas que se reconstruyen al instalar dependencias. |
 | `auth.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `credentials*`, `secrets*`, `.aws`, `.ssh`, `.docker` | Patrones de archivos que podrían contener credenciales o claves privadas. |
@@ -426,7 +408,7 @@ Access-Control-Allow-Origin: *
 curl: (7) Failed to connect to localhost port 8001 after 1 ms: Could not connect to server
 ```
 
-El código de salida de `curl` fue `7` (no se pudo conectar). El contenedor quedó con `Exited (137)` porque `docker stop` envió `SIGTERM` y, al no terminar dentro del tiempo de gracia, Docker lo terminó con `SIGKILL` (128 + 9 = 137); esto no afectó a `api-a`.
+El código de salida de `curl` fue `7` (no se pudo conectar). El contenedor quedó con `Exited (137)`. Se confirmó con `docker inspect` y con `/proc/1` que `php artisan serve` es el PID 1 del contenedor. Docker envía `SIGTERM` al PID 1, pero `artisan serve` no tiene registrado un manejador para esa señal: Laravel solo instala el trap de señales si la extensión `pcntl` está disponible, y la imagen no la incluye. Además, en Linux el PID 1 no aplica por sí solo la acción por defecto de `SIGTERM`. Docker espera el tiempo de gracia (10 s por defecto) y luego envía `SIGKILL`, que no se puede capturar; de ahí el código `128 + 9 = 137`. Esto no afectó a `api-a`. Mejora opcional: instalar `pcntl`, usar `docker run --init` o un entrypoint que reenvíe señales; no se cambió el Dockerfile.
 
 Esto demuestra el aislamiento: cada contenedor tiene su propio proceso, su propio espacio de red, su propio puerto interno y su propio ciclo de vida. Detener `api-b` no detuvo el proceso de `api-a` ni afectó su puerto `8000`. La imagen compartida tampoco se modificó.
 
@@ -471,18 +453,28 @@ La respuesta regresó porque el contenedor conserva su sistema de archivos escri
 
 **Por qué se usa `--env-file`.** `docker run --env-file .env.docker` inyecta las variables en el proceso del contenedor sin modificar la imagen. El mismo artefacto `is803-api:v1` se puede ejecutar en desarrollo, laboratorio o producción cambiando únicamente el archivo de entorno. La clave real generada con `php artisan key:generate --env=docker` vive solo en `.env.docker`, que está ignorado por Git.
 
-**Qué pasa con la base de datos y los logs si se elimina el contenedor.** Todo lo que se escribe en la capa escribible del contenedor (por ejemplo, `database/database.sqlite`, `storage/logs/laravel.log`, sesiones y caché de archivos) se pierde al ejecutar `docker rm`. La imagen no contiene esos datos y no se entera de los cambios. En esta práctica no se montaron volúmenes porque el objetivo era demostrar el ciclo de vida y el aislamiento, y `/api/health` no depende de datos persistentes.
+**Qué pasa con la base de datos y los logs si se elimina el contenedor.** La base SQLite (`database/database.sqlite`) y las sesiones o caché de archivos se escriben en la capa escribible del contenedor y se pierden al ejecutar `docker rm`. Con `LOG_CHANNEL=stderr`, valor de `.env.docker.example` y canal definido en `config/logging.php` con `php://stderr`, Laravel no escribe `storage/logs/laravel.log`: envía sus logs a la salida de error del contenedor. El servidor embebido también escribe sus trazas de acceso en esa salida. Docker las captura con su driver de logs y se consultan con `docker logs api-a` o `docker logs -f api-a`; sobreviven a `stop`/`start`, pero con el driver `json-file` por defecto se eliminan al hacer `docker rm`. La imagen no contiene esos datos y no se entera de los cambios. En esta práctica no se montaron volúmenes porque el objetivo era demostrar el ciclo de vida y el aislamiento, y `/api/health` no depende de datos persistentes.
+
+Para ver los logs del contenedor:
+
+```bash
+docker logs api-a
+docker logs -f api-a
+docker logs --tail 100 api-a
+```
+
+No se escribe en `storage/logs` mientras se mantenga `LOG_CHANNEL=stderr`. Para conservar logs en archivo habría que cambiar a un canal `single` o `daily`, montar `storage/logs` y asumir esa configuración; no se hizo porque la plantilla y el canal `stderr` del repositorio ya coinciden.
 
 **Volúmenes que harían falta en un caso real.** Para conservar datos habría que montar, como mínimo:
 
 | Dato | Volumen sugerido | Motivo |
 |---|---|---|
 | Base SQLite | `-v api-db:/app/database` | Conservar `database.sqlite` al recrear el contenedor. |
-| Logs | `-v api-logs:/app/storage/logs` | Conservar o recolectar logs fuera del contenedor. |
+| Logs | Driver de logs de Docker (por ejemplo, `journald`, `syslog` o `fluentd`) | Con `LOG_CHANNEL=stderr` no se escribe en `storage/logs`; para persistirlos tras `docker rm` se usa un driver externo. Montar `storage/logs` solo tendría sentido si se cambia a un canal de archivo. |
 | Archivos subidos | `-v api-storage:/app/storage/app` | Persistir archivos de la aplicación. |
 | Sesiones/caché de archivos | `-v api-framework:/app/storage/framework` | Mantener sesiones y caché si se usan drivers de archivo. |
 
-Si se usara PostgreSQL o MySQL externos, la persistencia correspondería al servidor de base de datos o a su propio volumen, no al contenedor de la API. En producción también conviene enviar los logs a la salida estándar y recolectarlos con el motor de contenedores, en lugar de depender del sistema de archivos.
+Si se usara PostgreSQL o MySQL externos, la persistencia correspondería al servidor de base de datos o a su propio volumen, no al contenedor de la API. Con `LOG_CHANNEL=stderr` los logs ya se envían a la salida del contenedor; para conservarlos más allá de `docker rm` se debe configurar un driver de logs externo o cambiar a un canal de archivo y montar `storage/logs`.
 
 ## 19. Diagrama de la práctica
 
@@ -511,7 +503,7 @@ Equipo anfitrión
 - **Dos extensiones de base de datos.** El `.env` local usa PostgreSQL y `.env.example` usa SQLite. Se instalaron `pdo_pgsql` y `pdo_sqlite` para cubrir ambos casos; el contenedor de laboratorio usa SQLite para no depender de un servidor externo.
 - **Composer dentro de la imagen.** Se ejecutó `composer install --no-dev --optimize-autoloader` en el build para que `vendor/` no dependa del anfitrión. Esto también permitió verificar que la imagen funciona sin el `vendor/` local.
 - **Sin secretos en la imagen.** `.env` y `.env.*` están en `.dockerignore`; la plantilla `.env.docker.example` no contiene valores reales. La comprobación con `ls` y `find` confirmó la ausencia de `.env` y `.env.docker`.
-- **Sin volúmenes en esta práctica.** Se explicó qué se perdería y qué volúmenes harían falta, pero no se montaron porque `/api/health` no usa base de datos ni logs persistentes y el objetivo era el aislamiento.
+- **Sin volúmenes en esta práctica.** Se explicó qué se perdería y qué volúmenes harían falta, pero no se montaron porque `/api/health` no usa base de datos y los logs se consultan con `docker logs`; el objetivo era el aislamiento.
 - **Sin pruebas automatizadas.** La práctica se verificó manualmente con `curl` y comandos de Docker, como pedía el enunciado.
 - **Repositorio sin Git inicial.** La carpeta no tenía `.git`; se inicializó un repositorio local en la rama `practica-4.1` con un commit de línea base para poder trabajar de forma ordenada. No se modificó código existente salvo la ruta `/api/health` y los archivos de la práctica.
 - **Dificultad de la clave.** `php artisan key:generate --env=docker` se ejecutó sobre `.env.docker` y se comprobó que `.env` local no cambiara; la clave no se mostró en ningún momento.

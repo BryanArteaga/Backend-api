@@ -1,8 +1,8 @@
 # Evidencias de pruebas manuales — Práctica 4.1 (IS-803)
 
-**Estudiante:** Bryan Arteaga  
-**Práctica:** 4.1 Arquitecturas de ejecución y aislamiento de procesos  
-**Grupo:** 03  
+**Estudiante:** Bryan Arteaga
+**Práctica:** 4.1 Arquitecturas de ejecución y aislamiento de procesos
+**Grupo:** 03
 **Fecha:** 5 de diciembre de 2026
 
 Este es el único archivo de evidencias de la práctica. Todas las comprobaciones se hicieron a mano con `curl` y comandos de Docker; no se escribieron pruebas automatizadas ni scripts de prueba. Las líneas `[CAPTURA: ...]` indican dónde el estudiante puede insertar una captura de pantalla; las salidas ya están copiadas como texto para que la práctica se pueda repetir sin depender de imágenes.
@@ -367,6 +367,81 @@ Cada contenedor tiene procesos propios y un mapeo de puertos propio. La respuest
 
 [CAPTURA: salida de `docker inspect` o de `docker port` para las dos instancias]
 
+### 8.1. Comprobación de PID 1
+
+```bash
+$ docker inspect -f '{{.Name}} State.Pid={{.State.Pid}} Status={{.State.Status}}' api-b
+/api-b State.Pid=31518 Status=running
+```
+
+El `State.Pid` anterior es el PID del proceso en el anfitrión. Ese número cambia cada vez que el contenedor se arranca; el valor `31518` corresponde a la ejecución posterior al reinicio de la sección 10, mientras que la tabla de la sección 8 se tomó antes de detener `api-b`. Dentro del contenedor se confirmó que el proceso es el PID 1:
+
+```bash
+$ docker exec api-b sh -c 'cat /proc/1/cmdline | tr "\0" " "; echo; grep -E "^(Name|Pid|PPid):" /proc/1/status'
+php artisan serve --host=0.0.0.0 --port=8000
+Name:	php
+Pid:	1
+PPid:	0
+```
+
+También se comprobó que la imagen no tiene la extensión `pcntl`:
+
+```bash
+$ docker exec api-b php -m | grep -i pcntl || echo 'pcntl NO está instalado'
+pcntl NO está instalado
+```
+
+`php artisan serve` es el PID 1 y no registra el trap de `SIGTERM` porque Laravel solo lo instala cuando `pcntl` está disponible. Como PID 1 tampoco aplica por sí solo la acción por defecto de `SIGTERM`, Docker espera el tiempo de gracia y envía `SIGKILL`, lo que produce el código `137`.
+
+### 8.2. Logs por stderr
+
+La plantilla del contenedor y la configuración de Laravel coinciden en usar `stderr`:
+
+```bash
+$ grep -n '^LOG_CHANNEL=' .env.docker.example
+21:LOG_CHANNEL=stderr
+
+$ grep -n -A8 "'stderr' =>" config/logging.php
+105:        'stderr' => [
+106-            'driver' => 'monolog',
+107-            'level' => env('LOG_LEVEL', 'debug'),
+108-            'handler' => StreamHandler::class,
+109-            'handler_with' => [
+110-                'stream' => 'php://stderr',
+111-            ],
+112-            'formatter' => env('LOG_STDERR_FORMATTER'),
+113-            'processors' => [PsrLogMessageProcessor::class],
+```
+
+Los logs se consultan con `docker logs`:
+
+```bash
+$ docker logs api-a 2>&1 | head -12
+
+   INFO  Server running on [http://0.0.0.0:8000].
+
+  Press Ctrl+C to stop the server
+
+  2026-12-06 04:14:44 /health ...................................... ~ 0.06ms
+  2026-12-06 04:14:49 /api/health .................................. ~ 0.18ms
+  2026-12-06 04:15:03 /api/health .................................. ~ 0.09ms
+  2026-12-06 04:15:14 /health ...................................... ~ 0.06ms
+  2026-12-06 04:15:44 /health ...................................... ~ 0.12ms
+  2026-12-06 04:16:14 /health ...................................... ~ 0.11ms
+  2026-12-06 04:16:28 /api/health .................................. ~ 0.11ms
+```
+
+El directorio `storage/logs` está vacío en el contenedor, lo que confirma que no se está escribiendo `laravel.log`:
+
+```bash
+$ docker exec api-a sh -c 'ls -la /app/storage/logs'
+total 8
+drwxr-xr-x 2 root root 4096 Sep  8 16:09 .
+drwxr-xr-x 5 root root 4096 Aug 25 16:26 ..
+```
+
+Con el driver `json-file` por defecto, los logs se conservan entre `stop` y `start`, pero se eliminan al hacer `docker rm`; para persistirlos se necesita un driver de logs externo o cambiar a un canal de archivo y montar `storage/logs`.
+
 ## 9. Detener `api-b` y comprobar cuál sigue respondiendo
 
 ```bash
@@ -461,20 +536,7 @@ Access-Control-Allow-Origin: *
 
 ## 11. Estado final y limpieza
 
-No se eliminaron ni la imagen ni los contenedores. Al terminar, `api-a` está en ejecución y `api-b` también quedó arrancado después de la prueba de reinicio.
-
-```bash
-$ docker ps
-CONTAINER ID   IMAGE                             COMMAND                  CREATED         STATUS                 PORTS                                                                                                                                                     NAMES
-c9a691b04cb6   is803-api:v1                      "docker-php-entrypoi…"   2 minutes ago   Up 48 seconds          0.0.0.0:8001->8000/tcp, [::]:8001->8000/tcp                                                                                                               api-b
-3e4352450100   is803-api:v1                      "docker-php-entrypoi…"   2 minutes ago   Up 2 minutes           0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp                                                                                                               api-a
-2cc00a352fbe   rabbitmq:3.13-management-alpine   "docker-entrypoint.s…"   2 weeks ago     Up 6 hours (healthy)   4369/tcp, 5671/tcp, 0.0.0.0:5672->5672/tcp, [::]:5672->5672/tcp, 15671/tcp, 15691-15692/tcp, 25672/tcp, 0.0.0.0:15672->15672/tcp, [::]:15672->15672/tcp   prototipomodulo-php-rabbitmq-1
-be94992953b0   medtriaje-app:dev                 "/usr/local/bin/medt…"   2 months ago    Up 6 hours (healthy)   0.0.0.0:8080->80/tcp, [::]:8080->80/tcp                                                                                                                   prototipomodulo-php-app-1
-0da1f56d0c5a   medtriaje-app:dev                 "/usr/local/bin/medt…"   2 months ago    Up 6 hours (healthy)   0.0.0.0:8081->80/tcp, [::]:8081->80/tcp                                                                                                                   prototipomodulo-php-app2-1
-244903c4e19d   mysql:8.4                         "docker-entrypoint.s…"   2 months ago    Up 6 hours (healthy)   3306/tcp, 33060/tcp                                                                                                                                       prototipomodulo-php-db-1
-```
-
-Para ver solo las instancias de la práctica:
+No se eliminaron ni la imagen ni los contenedores. Al terminar, `api-a` está en ejecución y `api-b` también quedó arrancado después de la prueba de reinicio. El estado final se consulta solo para las instancias de la práctica:
 
 ```bash
 $ docker ps --filter name=api- --format 'table {{.Names}}\t{{.ID}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
@@ -491,7 +553,7 @@ docker rm api-a api-b
 docker rmi is803-api:v1
 ```
 
-[CAPTURA: `docker ps` final con `api-a` en ejecución]
+[CAPTURA: `docker ps` final mostrando solo los contenedores api-a y api-b]
 
 ## 12. Repetición completa de la práctica
 
@@ -523,21 +585,25 @@ docker ps --filter name=api-
 curl -sS -i http://localhost:8000/api/health
 curl -sS -i http://localhost:8001/api/health
 
-# 6. Distinguir instancias
+# 6. Logs por stderr
+docker logs --tail 50 api-a
+
+# 7. Distinguir instancias y comprobar PID 1
 docker port api-a
 docker port api-b
 docker inspect -f '{{.Name}} | ID={{.Id}} | IP={{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' api-a api-b
+docker exec api-b sh -c 'grep -E "^(Name|Pid|PPid):" /proc/1/status'
 
-# 7. Detener y comprobar
+# 8. Detener y comprobar
 docker stop api-b
 curl -sS -i http://localhost:8000/api/health
 curl -sS -i http://localhost:8001/api/health
 
-# 8. Reiniciar y comprobar
+# 9. Reiniciar y comprobar
 docker start api-b
 curl -sS -i http://localhost:8000/api/health
 curl -sS -i http://localhost:8001/api/health
 
-# 9. Estado final
+# 10. Estado final
 docker ps --filter name=api-
 ```
