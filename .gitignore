@@ -9,6 +9,7 @@ infra/.env
 .phpunit.result.cache
 /.codex
 /.cursor/
+/.evidencias-tmp/
 /.idea
 /.nova
 /.phpunit.cache
