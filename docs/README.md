@@ -1,288 +1,487 @@
-# Práctica 4.3 — Gestión de configuraciones y aprovisionamiento de entornos
+# Práctica 4.4 — Monitoreo, observabilidad y resiliencia
 
 - **Asignatura:** IS-803
-- **Grupo de la guía:** 05
-- **Tema:** 4.3 Gestión de configuraciones y aprovisionamiento de entornos
+- **Tema:** 4.4 Monitoreo, observabilidad, resiliencia y escalabilidad
 - **Modalidad:** individual
 - **Estudiante:** Bryan Arteaga
 - **Repositorio:** `Backend-api`
-- **Rama:** `practica-infra-proxy`
+- **Rama:** `practica-4-4`
+- **Evidencias:** [`EVIDENCIAS_PRUEBAS_MANUALES.md`](EVIDENCIAS_PRUEBAS_MANUALES.md)
 
-## 1. Descripción
+## 1. Resumen
 
-La práctica monta un entorno de cinco componentes con Docker Compose: un cliente, un proxy inverso NGINX, la API Laravel, PostgreSQL y un servidor de archivos. El proxy es el único servicio publicado al equipo anfitrión; el backend, la base de datos y los archivos quedan en una red interna de Compose y se resuelven por nombre de servicio.
+La práctica comprueba dos cosas. Primero, que una API puede distinguir entre estar viva y estar lista, y que sus registros se pueden seguir con un identificador de correlación. Segundo, que dos instancias de la misma API detrás de NGINX mantienen el servicio cuando una falla.
 
-El objetivo es demostrar tres cosas:
+Se agregaron dos sondas. `/api/health` comprueba que el proceso HTTP responda y `/api/ready` comprueba que PostgreSQL acepte una consulta trivial. Un middleware propaga `X-Correlation-ID` por la solicitud, la respuesta y los registros. Las dos instancias usan la misma imagen Laravel, se publican en `8001` y `8002`, tienen un `INSTANCE_ID` distinto y comparten el PostgreSQL de la práctica 4.3.
 
-1. El backend responde a `GET /api/health` desde la red interna antes de configurar el proxy.
-2. NGINX valida su configuración y publica `/api/health` como único punto de entrada.
-3. El cliente puede usar el proxy, pero no acceder directamente al backend ni al puerto de PostgreSQL.
+Todas las comprobaciones fueron manuales. No se agregaron pruebas automatizadas ni scripts de prueba al repositorio.
 
-> **Puerto del proxy.** La guía pide el puerto `8080` en el anfitrión. En este equipo el `8080` estaba ocupado por un contenedor ajeno a la práctica, así que el proxy se publica en `18080` para no detenerlo. NGINX sigue escuchando en `8080` dentro del contenedor; solo cambia el puerto del anfitrión. Si `8080` está libre, basta con poner `PROXY_PORT=8080` en `infra/.env`.
-
-## 2. Diagrama de la arquitectura
+## 2. Arquitectura
 
 ```mermaid
 flowchart LR
     C["Cliente<br/>equipo anfitrión<br/>curl"]
-    P["Proxy inverso NGINX<br/>servicio: proxy<br/>escucha 8080<br/>publicado: 18080"]
-    B["Backend Laravel<br/>servicio: backend<br/>8000/tcp"]
-    D[("PostgreSQL<br/>servicio: postgres<br/>5432/tcp")]
-    F["Servidor de archivos<br/>servicio: archivos<br/>80/tcp"]
+    P["NGINX 4.4<br/>proxy<br/>publicado :18080<br/>escucha :8080"]
+    A1["api-1<br/>INSTANCE_ID=api-1<br/>publicado :8001 → :8000"]
+    A2["api-2<br/>INSTANCE_ID=api-2<br/>publicado :8002 → :8000"]
+    DB[("PostgreSQL 4.3<br/>:5432")]
 
     C -->|"HTTP :18080"| P
-    P -->|"proxy_pass /api/<br/>backend:8000"| B
-    B -.->|"conexión PDO<br/>postgres:5432"| D
-    P -.->|"red interna<br/>sin ruta publicada"| F
-
-    subgraph RED_INTERNA["Red interna de Compose (internal: true)"]
-        B
-        D
-        F
-    end
-
-    subgraph RED_EDGE["Red edge"]
-        P
-    end
+    P -->|"round robin<br/>host.docker.internal:8001"| A1
+    P -->|"round robin<br/>host.docker.internal:8002"| A2
+    A1 -.->|"SELECT 1"| DB
+    A2 -.->|"SELECT 1"| DB
 ```
 
-**Ruta de una solicitud a `/api/health`:**
+| Componente | Función | Puerto interno | Puerto publicado | Redes |
+|---|---|---|---|---|
+| Cliente | Ejecuta `curl` desde el anfitrión | — | — | Fuera de Compose |
+| `proxy` | NGINX, punto de entrada y balanceo | `8080` | `18080` | `is803-4-4_edge` |
+| `api-1` | Instancia Laravel con `INSTANCE_ID=api-1` | `8000` | `8001` | `is803-4-3_interna` y `is803-4-4_edge` |
+| `api-2` | Instancia Laravel con `INSTANCE_ID=api-2` | `8000` | `8002` | `is803-4-3_interna` y `is803-4-4_edge` |
+| PostgreSQL | Base reutilizada de la práctica 4.3 | `5432` | Ninguno | `is803-4-3_interna` |
 
-1. El cliente ejecuta `curl -i http://localhost:18080/api/health`.
+El proxy es el único servicio publicado en `18080`. Las instancias se publican en `8001` y `8002` para probarlas por separado y porque el upstream de NGINX usa esos puertos. PostgreSQL no se publica al anfitrión y se reutiliza el volumen de 4.3.
+
+**Ruta de una solicitud a `/api/ready`:**
+
+1. El cliente ejecuta `curl -H 'X-Correlation-ID: ...' http://localhost:18080/api/ready`.
 2. Docker entrega la conexión al contenedor `proxy` en el puerto interno `8080`.
-3. NGINX aplica `location /api/` y hace `proxy_pass http://backend:8000`.
-4. El backend Laravel atiende la ruta y responde `{"status":"ok"}` con HTTP 200.
-5. La respuesta vuelve por el proxy al cliente.
+3. NGINX elige una instancia del upstream y reenvía la solicitud a `host.docker.internal:8001` o `:8002`.
+4. La instancia ejecuta `SELECT 1` contra `postgres:5432` por la red interna.
+5. La respuesta vuelve al proxy con la cabecera `X-Correlation-ID`.
+6. El cliente recibe el código, el cuerpo y el identificador. NGINX y la instancia dejan el rastro en sus registros.
 
-`/api/health` es una ruta estática y no consulta la base de datos. La conexión a PostgreSQL se comprobó aparte con `php artisan db:show`; las rutas que sí usen Eloquent seguirían el tramo `backend:8000 → postgres:5432`.
+## 3. Configuración de las dos instancias
 
-## 3. Componentes, nombres y puertos
+El compose `infra/docker-compose.4.4.yml` define `api-1` y `api-2` a partir de la misma imagen `is803-api:4.4`. El fragmento siguiente muestra la configuración relevante, sin credenciales.
 
-Los valores de IP se obtuvieron con `docker inspect` sobre los contenedores reales del compose.
+```yaml
+services:
+  api-1:
+    image: is803-api:4.4
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: <APP_KEY>
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: <POSTGRES_DB>
+      DB_USERNAME: <POSTGRES_USER>
+      DB_PASSWORD: <POSTGRES_PASSWORD>
+      LOG_CHANNEL: stderr
+      INSTANCE_ID: api-1
+    ports:
+      - "8001:8000"
+    networks:
+      - interna
+      - edge
 
-| Componente | Servicio / contenedor | Función | Red y nombre | IP real | Puerto interno | Puerto publicado |
-|---|---|---|---|---|---|---|
-| Cliente | equipo anfitrión | Ejecuta `curl` y las comprobaciones manuales | Fuera de Compose | `127.0.0.1` | — | — |
-| Proxy inverso | `proxy` / `is803-4-3-proxy-1` | Único punto de entrada; reenvía `/api/` al backend | `is803-4-3_interna` y `is803-4-3_edge` | `172.19.0.5` y `172.20.0.2` | `8080/tcp` | `18080` |
-| Backend | `backend` / `is803-4-3-backend-1` | API Laravel; atiende `/api/health` y las rutas de la aplicación | `is803-4-3_interna` como `backend` | `172.19.0.4` | `8000/tcp` | Ninguno |
-| Base de datos | `postgres` / `is803-4-3-postgres-1` | PostgreSQL 16; datos de la aplicación | `is803-4-3_interna` como `postgres` | `172.19.0.3` | `5432/tcp` | Ninguno |
-| Servidor de archivos | `archivos` / `is803-4-3-archivos-1` | NGINX que sirve un directorio de ejemplo | `is803-4-3_interna` como `archivos` | `172.19.0.2` | `80/tcp` | Ninguno |
+  api-2:
+    image: is803-api:4.4
+    environment:
+      APP_ENV: production
+      APP_DEBUG: "false"
+      APP_KEY: <APP_KEY>
+      DB_CONNECTION: pgsql
+      DB_HOST: postgres
+      DB_PORT: "5432"
+      DB_DATABASE: <POSTGRES_DB>
+      DB_USERNAME: <POSTGRES_USER>
+      DB_PASSWORD: <POSTGRES_PASSWORD>
+      LOG_CHANNEL: stderr
+      INSTANCE_ID: api-2
+    ports:
+      - "8002:8000"
+    networks:
+      - interna
+      - edge
+```
 
-La red `is803-4-3_interna` tiene `internal: true`. El proxy está conectado también a `is803-4-3_edge` para poder publicar el puerto y recibir tráfico del anfitrión. Los demás servicios no están en `edge`.
+Los valores reales de `<APP_KEY>` y `<POSTGRES_PASSWORD>` viven en `infra/.env`, que está ignorado por Git. No se copian a la imagen, al compose ni a esta documentación.
 
-## 4. Configuración del proxy
+### 3.1 Decisión sobre `INSTANCE_ID`
 
-Archivo: `infra/nginx/proxy.conf`.
+`config/app.php` agrega `'instance_id' => env('INSTANCE_ID')`. El controlador de `/api/health` solo incluye el campo cuando la variable tiene un valor no vacío.
+
+| Situación | Cuerpo de `/api/health` |
+|---|---|
+| `INSTANCE_ID` no definido | `{"status":"ok"}` |
+| `INSTANCE_ID=api-1` | `{"status":"ok","instance_id":"api-1"}` |
+| `INSTANCE_ID=api-2` | `{"status":"ok","instance_id":"api-2"}` |
+
+La decisión mantiene la compatibilidad con la respuesta base de la práctica 4.1. El campo es opcional a propósito. Así la ruta sigue siendo la misma para una instancia aislada y el balanceo puede distinguir las dos instancias cuando la variable está definida. La comprobación sin `INSTANCE_ID` se hizo con un contenedor temporal y devolvió exactamente `{"status":"ok"}`.
+
+## 4. Configuración de NGINX
+
+Archivo: `infra/nginx/proxy.4.4.conf`.
 
 ```nginx
+upstream api_cluster {
+    server host.docker.internal:8001 max_fails=1 fail_timeout=5s;
+    server host.docker.internal:8002 max_fails=1 fail_timeout=5s;
+}
+
+map $sent_http_x_correlation_id $log_correlation_id {
+    default $sent_http_x_correlation_id;
+    ""      $http_x_correlation_id;
+}
+
+log_format with_correlation '$remote_addr - $remote_user [$time_local] "$request" '
+                            '$status $body_bytes_sent "$http_referer" '
+                            '"$http_user_agent" correlation_id=$log_correlation_id '
+                            'upstream=$upstream_addr';
+
 server {
     listen 8080;
     server_name _;
 
+    access_log /dev/stdout with_correlation;
+
     location /api/ {
-        proxy_pass http://backend:8000;
+        proxy_pass http://api_cluster;
 
         proxy_http_version 1.1;
         proxy_set_header Host $host;
-        proxy_set_header X-Request-ID $request_id;
+        proxy_set_header X-Correlation-ID $http_x_correlation_id;
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
 
         proxy_connect_timeout 5s;
         proxy_read_timeout 30s;
+
+        proxy_next_upstream error timeout;
+        proxy_next_upstream_tries 2;
+        proxy_next_upstream_timeout 10s;
     }
 }
 ```
 
-`proxy_pass http://backend:8000` usa el nombre del servicio y el puerto interno. El backend no necesita publicar `8000` al anfitrión: el puerto queda expuesto solo dentro de la red de Compose. El `EXPOSE 8000` del Dockerfile documenta el puerto interno, pero no crea un mapeo al anfitrión.
+Puntos importantes:
 
-## 5. Variables de entorno
+- `proxy_pass http://api_cluster` no lleva barra final, así que `/api/health` llega al upstream como `/api/health`.
+- `max_fails=1` retira un servidor del reparto después de una falla y `fail_timeout=5s` indica cuánto tiempo se mantiene fuera antes de volver a probarlo.
+- `proxy_next_upstream error timeout` permite reintentar en otra instancia cuando hay un error de conexión o un timeout, pero no cuando la aplicación responde `500`, `502`, `503` o `504`. Esa decisión evita ocultar errores de la aplicación y reintentar operaciones que ya se ejecutaron.
+- `proxy_next_upstream_tries 2` limita el reintento a una segunda instancia.
+- `proxy_connect_timeout 5s` y `proxy_read_timeout 30s` acotan la espera. `proxy_next_upstream_timeout 10s` acota el tiempo total dedicado a reintentos.
+- `X-Correlation-ID` se reenvía sin cambios. El `map` del log prefiere el ID que Laravel devolvió en la respuesta y usa el de la solicitud cuando NGINX genera un error sin pasar por la API, como el `502`.
 
-La plantilla versionada es `infra/.env.example`, con valores ficticios. El archivo real `infra/.env` está ignorado por Git y no se incluye en la entrega.
+La configuración se validó con `nginx -t` y se recargó con `nginx -s reload`. Ambas operaciones terminaron sin errores.
 
-| Variable | Valor de ejemplo / uso |
+### 4.1 Decisión de topología
+
+El proxy corre dentro de un contenedor. Para NGINX, `localhost` es el propio contenedor, no el equipo anfitrión. Por eso el upstream no usa `localhost:8001` ni `127.0.0.1:8001`.
+
+Se eligió `host.docker.internal` con esta entrada en el servicio `proxy`:
+
+```yaml
+extra_hosts:
+  - "host.docker.internal:host-gateway"
+```
+
+En Linux, `host.docker.internal` no existe por defecto; `host-gateway` lo resuelve a la puerta de enlace del anfitrión. En la ejecución documentada, NGINX registró los upstream como `172.17.0.1:8001` y `172.17.0.1:8002`, que es la puerta de enlace de Docker, no la IP interna de las instancias.
+
+Ventajas:
+
+- El upstream usa exactamente los puertos publicados `8001` y `8002`.
+- Las instancias se pueden probar de forma directa desde el anfitrión, sin pasar por el proxy.
+- La configuración es explícita y no depende de que NGINX comparta una red con las instancias.
+
+Costos y límites:
+
+- Hay un salto adicional por la puerta de enlace y el NAT del anfitrión.
+- El puerto publicado queda accesible desde el anfitrión y desde cualquier contenedor que pueda alcanzar esa puerta. En un entorno real conviene restringirlo con firewall o usar una red de servicio.
+- Depende de `extra_hosts`; si se ejecuta en otro entorno sin esa entrada, el nombre no resuelve.
+
+La alternativa sería poner el proxy y las instancias en la misma red de Compose y usar `api-1:8000` y `api-2:8000`. Es más directa y evita el NAT, pero entonces el upstream no usaría los puertos `8001` y `8002` y las pruebas directas a esos puertos quedarían separadas del camino real. Para el laboratorio se prefirió la primera opción porque hace visible el requisito de los dos puertos y permite comprobar cada instancia por separado.
+
+**Detalle de la red interna.** `is803-4-3_interna` tiene `internal: true`. Cuando las instancias se dejaron solo en esa red, Docker creó la configuración de puertos pero no la aplicó: `NetworkSettings.Ports` quedó vacío y `8001`/`8002` no respondían. La conexión a `edge` es la que habilita la publicación. Por eso las instancias están en `interna` para PostgreSQL y en `edge` para los puertos; el proxy está solo en `edge`. PostgreSQL sigue sin estar publicado.
+
+## 5. Parte 1: salud, readiness y correlación
+
+### 5.1 Contratos de las sondas
+
+| Ruta | Comprobación | Respuesta correcta | Respuesta de fallo |
+|---|---|---|---|
+| `GET /api/health` | El proceso HTTP responde | `200 {"status":"ok"}` | `503` o timeout si el proceso no responde |
+| `GET /api/ready` | `DB::select('SELECT 1')` | `200 {"ready":true}` | `503 {"ready":false}` |
+
+`/api/health` no consulta PostgreSQL ni ninguna otra dependencia. `/api/ready` sí consulta la base y devuelve `503` cuando la conexión falla. La respuesta de error no incluye mensaje de excepción, nombre de host, usuario, contraseña, base de datos ni ruta interna.
+
+La diferencia es intencional:
+
+- `health` equivale a una sonda de liveness. Responde si el proceso está vivo.
+- `ready` equivale a una sonda de readiness. Responde si la instancia puede atender operaciones que dependen de la base.
+
+Una instancia puede estar viva y no estar lista. Ese fue el estado observado al detener PostgreSQL.
+
+### 5.2 Correlación de registros
+
+El middleware `App\Http\Middleware\CorrelationId` se registra en el grupo `api` y hace cuatro cosas:
+
+1. Lee la cabecera `X-Correlation-ID` de la solicitud.
+2. Elimina saltos de línea y limita el valor a 128 caracteres.
+3. Si la cabecera no viene o queda vacía, genera un UUID.
+4. Guarda el valor en los atributos de la solicitud, lo agrega al contexto del log y lo devuelve en la cabecera de la respuesta.
+
+El identificador queda disponible para cualquier registro emitido durante la solicitud mediante `Log::withContext`. NGINX reenvía la cabecera sin modificarla y el backend devuelve la misma que recibió, o la generada cuando el cliente no envió ninguna.
+
+Cada operación de las sondas deja una línea con estos campos:
+
+```json
+{
+  "correlation_id": "f3-r-down-1",
+  "timestamp": "2026-12-06T16:19:39+00:00",
+  "route": "/api/ready",
+  "result": "not_ready",
+  "http_status": 503,
+  "instance_id": "api-2",
+  "exception_class": "Illuminate\\Database\\QueryException"
+}
+```
+
+`exception_class` solo aparece cuando hay una excepción. Los registros de `503` se emiten con nivel `ERROR`; los de `200`, con nivel `INFO`. No se registran el mensaje completo de la excepción, la consulta SQL, el host, el usuario, la contraseña, la base ni el stack. En `/api/ready` la excepción se captura dentro del controlador, así que Laravel no vuelca el error completo por su cuenta.
+
+### 5.3 Experimento con la base arriba, detenida y restaurada
+
+Se hicieron tres llamadas a `/api/health` y tres a `/api/ready` en cada estado, todas por el proxy y con un identificador enviado por el cliente. Las llamadas con la base arriba y detenida fueron a las `16:19:39 UTC`; las posteriores a la restauración, a las `16:19:46 UTC`.
+
+| Estado | Sonda | HTTP | Tiempo (s) | Instancias que respondieron, en orden | Resultado |
+|---|---|---:|---:|---|---|
+| Base arriba | `/api/health` | 200 | 0.006–0.011 | api-1, api-1, api-2 | `ok` |
+| Base arriba | `/api/ready` | 200 | 0.015–0.027 | api-2, api-1, api-2 | `ready` |
+| Base detenida | `/api/health` | 200 | 0.006–0.008 | api-1, api-2, api-1 | `ok` |
+| Base detenida | `/api/ready` | 503 | 0.107–0.276 | api-2, api-1, api-2 | `not_ready` + `QueryException` |
+| Base restaurada | `/api/health` | 200 | 0.006–0.007 | api-1, api-2, api-1 | `ok` |
+| Base restaurada | `/api/ready` | 200 | 0.015–0.017 | api-2, api-1, api-2 | `ready` |
+
+Las cifras exigidas quedan así:
+
+- `/api/ready` con la base arriba: `200`, tiempos entre `0.015` y `0.027 s`.
+- `/api/ready` con la base detenida: `503`, tiempos entre `0.107` y `0.276 s`.
+
+El detalle de las 18 llamadas, con cada `time_total`, está en [`EVIDENCIAS_PRUEBAS_MANUALES.md`](EVIDENCIAS_PRUEBAS_MANUALES.md).
+
+**Lectura de los resultados:**
+
+- `health` se mantuvo en `200` en los tres estados. El proceso HTTP seguía vivo aunque PostgreSQL estuviera detenido.
+- `ready` pasó de `200` a `503` al detener PostgreSQL y volvió a `200` al restaurarlo.
+- Los tiempos de `ready` con la base detenida fueron mayores que con la base arriba, porque la conexión falla después de intentar resolver y conectar. No son un benchmark: incluyen proxy, red y la primera conexión de cada solicitud.
+- La primera llamada a `ready` con la base detenida tardó `0.276035 s`; las siguientes, alrededor de `0.108 s`. La diferencia es coherente con el intento inicial de conexión y el posterior rechazo rápido.
+- No se observó ningún detalle de la base en los cuerpos de error ni en los registros.
+
+### 5.4 Alertas y acciones por estado
+
+| Señal observada | Interpretación | Alerta sugerida | Acción |
+|---|---|---|---|
+| `health` 200 y `ready` 200 | La instancia está viva y puede usar la base | Ninguna | Mantener la instancia en el balanceo |
+| `health` 200 y `ready` 503 | El proceso vive, pero PostgreSQL no responde | Crítica si se mantiene varias comprobaciones seguidas | Sacar la instancia del balanceo; revisar PostgreSQL, su contenedor, el volumen y la red; no reiniciar la API por este síntoma |
+| `health` 200 y `ready` con timeout | El proceso vive, pero la comprobación no termina | Advertencia o crítica según la duración | Revisar latencia de la base, timeouts y saturación; no confundir con una caída del proceso |
+| `health` 503 o timeout | El proceso HTTP no responde | Crítica | Reiniciar la instancia, revisar logs y recursos; el problema no es la base |
+| `ready` vuelve a 200 | La dependencia se recuperó | Cerrar la alerta | Verificar varias llamadas y observar unos minutos antes de dar por resuelto |
+| `ready` 503 en ambas instancias | PostgreSQL es un punto único de fallo | Crítica | Restaurar la base; el balanceo no puede compensar una dependencia común caída |
+
+En producción conviene exigir varias fallas consecutivas antes de alertar, por ejemplo tres comprobaciones separadas por diez segundos, para evitar ruido por un fallo transitorio. En esta práctica se hizo una llamada por estado para que la relación causa-efecto fuera visible.
+
+La alerta de `ready` no debe disparar un reinicio automático de la API. El proceso está sano; el problema está en la dependencia. Reiniciar la instancia solo agrega ruido y puede empeorar la situación si la base está bajo carga.
+
+### 5.5 Límites de `SELECT 1`
+
+`SELECT 1` demuestra que la instancia puede abrir una conexión y que PostgreSQL acepta una consulta trivial. No demuestra todo lo que la aplicación necesita para operar.
+
+| Lo que sí comprueba | Lo que no comprueba |
 |---|---|
-| `APP_KEY` | `<APP_KEY>`; se genera localmente y no se documenta. |
-| `PROXY_PORT` | `18080`; puerto del anfitrión para el proxy. |
-| `POSTGRES_DB` | `laravel` |
-| `POSTGRES_USER` | `laravel` |
-| `POSTGRES_PASSWORD` | `<POSTGRES_PASSWORD>`; se genera localmente y no se documenta. |
-| `DB_CONNECTION` | `pgsql` |
-| `DB_HOST` | `postgres` |
-| `DB_PORT` | `5432` |
-| `DB_DATABASE` | `${POSTGRES_DB}` |
-| `DB_USERNAME` | `${POSTGRES_USER}` |
-| `DB_PASSWORD` | `${POSTGRES_PASSWORD}` |
-| `SESSION_DRIVER` | `file` |
-| `CACHE_STORE` | `file` |
-| `LOG_CHANNEL` | `stderr` |
+| Que el host y el puerto son alcanzables | Que las tablas y columnas existan |
+| Que las credenciales de conexión son aceptadas | Que las migraciones estén aplicadas |
+| Que el usuario puede ejecutar una consulta trivial | Que el usuario tenga permisos sobre las tablas reales |
+| Que el servidor responde en ese momento | Que la latencia cumpla un objetivo de servicio |
+| Que la base no está caída del todo | Que no haya bloqueos, saturación del pool, lag de réplica o falta de disco |
 
-`APP_KEY`, `POSTGRES_PASSWORD` y las credenciales reales viven solo en `infra/.env`. El compose las inyecta en el backend y en PostgreSQL; no se copian a la imagen.
+Una base lenta puede responder `SELECT 1` en pocos milisegundos y fallar en una consulta pesada. Una base con el esquema incompleto también puede responder `SELECT 1` y hacer que las rutas de negocio fallen. Por eso la sonda es útil para distinguir «proceso vivo» de «base disponible», pero no reemplaza una verificación de readiness de la aplicación completa.
 
-## 6. Cómo levantar el entorno
+Para una versión más estricta se podría consultar una tabla conocida, verificar la versión de migraciones, imponer un timeout explícito y medir la latencia. También conviene separar la sonda de infraestructura de la de aplicación: no es lo mismo «PostgreSQL acepta conexiones» que «esta versión del esquema puede atender tráfico».
 
-Requisitos: Docker con Compose v2, conexión para construir la imagen y el puerto `18080` libre.
+## 6. Parte 2: balanceo, caída y recuperación
 
-```bash
-cd "$(git rev-parse --show-toplevel)"
+### 6.1 Balanceo entre las dos instancias
 
-# 1. Crear el archivo local de variables.
-cp infra/.env.example infra/.env
+Se hicieron diez solicitudes a `http://localhost:18080/api/health` con identificadores `f4-lb-1` a `f4-lb-10`. Todas respondieron `200`.
 
-# 2. Generar los valores reales y escribirlos en infra/.env con un editor.
-#    No imprimir ni versionar esos valores.
-#    APP_KEY: una clave base64 de 32 bytes aleatorios.
-#    POSTGRES_PASSWORD: una contraseña aleatoria.
+| Instancia | Solicitudes | Códigos |
+|---|---:|---|
+| `api-1` | 6 | `200` |
+| `api-2` | 4 | `200` |
 
-# 3. Comprobar que el compose es válido.
-docker compose -f infra/docker-compose.yml config --quiet
+El reparto fue de seis solicitudes a `api-1` y cuatro a `api-2`. La secuencia no fue una alternancia estricta: las tres primeras fueron a `api-1` y luego el reparto se estabilizó.
 
-# 4. Construir el backend y levantar los cinco componentes.
-docker compose -f infra/docker-compose.yml up -d --build
+El contador del round-robin de NGINX es por proceso trabajador, no un contador único compartido entre todos. NGINX arranca varios workers y el sistema operativo reparte las conexiones entre ellos. Cada worker lleva su propia secuencia. Con `curl` se abre una conexión nueva por solicitud, así que cada una puede caer en un worker distinto. El resultado global puede desviarse de la alternancia, aunque tiende a repartirse de forma pareja con muchas solicitudes.
 
-# 5. Ver el estado y los puertos publicados.
-docker compose -f infra/docker-compose.yml ps
+Para diez solicitudes no se debe concluir que el balanceo esté mal. La prueba correcta es estadística: muchas solicitudes y conteo por instancia. Si se necesita afinidad de sesión, se puede usar `ip_hash`; si se busca repartir por carga, `least_conn`; si se quiere forzar una secuencia estricta para una demostración, se puede reducir a un worker, aunque no es una configuración recomendada para producción.
+
+### 6.2 Caída y recuperación
+
+Se detuvo `api-1` y se hicieron cinco solicitudes. Luego se restauró y se repitieron diez. Finalmente se detuvieron las dos para observar el límite.
+
+| Escenario | Instante (UTC) | HTTP | Instancia activa | Upstream en el log | Pérdida o degradación | Medida correctiva |
+|---|---|---|---:|---|---|---|
+| Normal, dos instancias | 16:22:48 | 200 | api-1 y api-2 | `8001` y `8002` | Ninguna | Ninguna |
+| `api-1` detenida, primera solicitud | 16:22:58 | 200 | api-2 | `8001, 8002` | Un fallo de conexión interno; NGINX reintentó y el cliente no vio error | `max_fails=1` deshabilita `api-1` durante `5s` |
+| `api-1` detenida, siguientes solicitudes | 16:22:58 | 200 | api-2 | `8002` | Capacidad reducida a la mitad; el servicio sigue disponible | Mantener `api-2`; revisar por qué cayó `api-1` |
+| `api-1` restaurada | 16:23:09 | 200 | api-2 y api-1 | `8002` y `8001` | Recuperación; la primera respuesta a `api-1` tardó `0.174598 s` | Esperar `fail_timeout` y verificar con varias llamadas |
+| Ambas detenidas | 16:23:19 | 502 | Ninguna | `8002, 8001` | Caída total; NGINX no tiene upstream sano | Restaurar las instancias; el `502` lo genera NGINX |
+| Ambas restauradas | 16:23:30 | 200 | api-1 | `8001` | Recuperación | Verificar `200` y observar los logs |
+
+La primera solicitud con `api-1` detenida es la más interesante. El log de NGINX muestra dos upstreams:
+
+```text
+... "GET /api/health HTTP/1.1" 200 48 ... correlation_id=f4-fail-1 upstream=172.17.0.1:8001, 172.17.0.1:8002
 ```
 
-El compose construye el backend con el `Dockerfile` de la raíz del repositorio y lo etiqueta como `is803-api:4.3`. El volumen `is803-4-3_postgres_data` conserva los datos de PostgreSQL entre reinicios.
+NGINX intentó `8001`, recibió `Connection refused`, marcó el servidor como temporalmente deshabilitado y reintentó en `8002`. El cliente recibió `200` y el cuerpo de `api-2`. El error quedó en el log de NGINX:
 
-Para detener el entorno sin borrar el volumen:
-
-```bash
-docker compose -f infra/docker-compose.yml down
+```text
+[error] connect() failed (111: Connection refused) while connecting to upstream ... upstream: "http://172.17.0.1:8001/api/health"
+[warn] upstream server temporarily disabled while connecting to upstream
 ```
 
-Para borrar también los datos de PostgreSQL:
+No hubo error visible para el cliente en esa solicitud, pero sí un fallo interno y un reintento. Las siguientes solicitudes fueron directamente a `8002` mientras `api-1` estuvo fuera. El servicio residual es real: con una instancia menos, la aplicación sigue respondiendo, pero con la mitad de capacidad y sin tolerancia a una segunda falla.
 
-```bash
-docker compose -f infra/docker-compose.yml down -v
+Al restaurar `api-1`, no volvió a recibir tráfico de inmediato. `fail_timeout=5s` la mantiene fuera durante ese periodo y luego NGINX la prueba de nuevo. Pasados diez segundos, el reparto volvió a incluirla. La primera respuesta de `api-1` fue más lenta, `0.174598 s`, porque el proceso estaba arrancando y atendiendo su primera solicitud.
+
+Con las dos instancias detenidas, NGINX devolvió `502 Bad Gateway` en `0.000744 s`, sin cuerpo JSON de la API. No hay reintento posible contra un upstream sano. Ese `502` es generado por NGINX, no por Laravel, y su log conserva el `X-Correlation-ID` de la solicitud:
+
+```text
+... "GET /api/health HTTP/1.1" 502 157 ... correlation_id=f4-502 upstream=172.17.0.1:8002, 172.17.0.1:8001
 ```
 
-## 7. Comprobaciones manuales
+### 6.3 `502` frente a `504`
 
-Todas las comprobaciones se hacen con Docker, NGINX y `curl`. Los comandos y las salidas completas están en `docs/EVIDENCIAS_PRUEBAS_MANUALES.md`.
+La diferencia depende de cómo falle el upstream.
 
-### 7.1 Backend desde la red interna
+- `502 Bad Gateway` aparece cuando la conexión se rechaza o el upstream responde algo inválido. En esta prueba, al detener el contenedor los puertos quedaron cerrados y el anfitrión rechazó la conexión con RST; NGINX respondió `502` casi de inmediato.
+- `504 Gateway Timeout` aparece cuando la conexión se establece o los paquetes se descartan, pero el upstream no responde dentro de `proxy_read_timeout`. En la práctica 4.3, al detener el backend dentro de la red, el nombre seguía resolviendo y los paquetes se descartaban sin RST; NGINX agotó el timeout y respondió `504`.
 
-Antes de configurar el proxy se comprobó que el backend responde desde otro contenedor de la misma red:
+Ambos son fallos de gateway, pero con causas distintas. El `502` de esta práctica no viene de Laravel y no tiene cuerpo JSON de la API. El `504` indica que el upstream no contestó a tiempo.
 
-```bash
-docker compose -f infra/docker-compose.yml exec archivos \
-  wget -qO- http://backend:8000/api/health
+### 6.4 Timeouts, reintentos y riesgo de duplicar un `POST`
+
+Los timeouts definen cuánto puede esperar el cliente y cuánto puede tardar NGINX en declarar una falla.
+
+- `proxy_connect_timeout 5s` cubre el establecimiento de la conexión. Si la instancia rechaza la conexión, la falla es inmediata; si los paquetes se descartan, puede agotarse el tiempo.
+- `proxy_read_timeout 30s` cubre la espera de la respuesta. Una operación lenta puede terminar en `504`.
+- `proxy_next_upstream_timeout 10s` limita el tiempo total de los reintentos.
+- `proxy_next_upstream_tries 2` permite como máximo una segunda instancia.
+
+El riesgo de duplicar un `POST` aparece cuando un reintento se hace después de que la primera instancia recibió y ejecutó la operación, pero antes de que el cliente reciba la respuesta. Por defecto, NGINX no reintenta métodos no idempotentes como `POST`, `PATCH` o `LOCK` si la solicitud ya se envió al upstream. La opción `non_idempotent` permite ese comportamiento y no está habilitada en esta configuración. Un fallo en la etapa de conexión, antes de enviar el cuerpo, sí puede reintentarse sin ejecutar dos veces la operación.
+
+Aun así, el riesgo existe en otros niveles:
+
+- Si se habilita `non_idempotent`, un `POST` puede ejecutarse dos veces.
+- Si el cliente reintenta por su cuenta tras un timeout, también puede duplicar.
+- Si se agregan `http_502` o `http_503` a `proxy_next_upstream`, NGINX podría reintentar respuestas de error de la aplicación y duplicar efectos.
+
+Para operaciones críticas conviene usar claves de idempotencia, deduplicación en la base o una cola de salida. También se puede limitar el reintento a `GET` y `HEAD`, o desactivarlo para escrituras. El reintento automático es valioso para lecturas y para fallos de conexión, pero no es una solución universal para escrituras.
+
+### 6.5 Correlación a través del proxy
+
+Una solicitud con `X-Correlation-ID: f4-header-1` devolvió la misma cabecera:
+
+```text
+HTTP/1.1 200 OK
+Server: nginx/1.27.5
+Content-Type: application/json
+X-Correlation-ID: f4-header-1
+
+{"status":"ok","instance_id":"api-1"}
 ```
 
-Resultado: `{"status":"ok"}`.
+El log de NGINX registró el identificador y el upstream:
 
-También se comprobó la conexión a PostgreSQL desde el backend:
-
-```bash
-docker compose -f infra/docker-compose.yml exec backend php artisan db:show
+```text
+... "GET /api/health HTTP/1.1" 200 48 ... correlation_id=f4-header-1 upstream=172.17.0.1:8001
 ```
 
-La salida confirmó PostgreSQL 16, base `laravel`, host `postgres`, puerto `5432`.
+Cuando el cliente no envía la cabecera, Laravel genera un UUID y lo devuelve. El `map` del log hace que NGINX registre ese mismo ID de respuesta:
 
-### 7.2 Validación de NGINX
-
-```bash
-docker compose -f infra/docker-compose.yml exec proxy nginx -t
+```text
+... "GET /api/health HTTP/1.1" 200 48 ... correlation_id=f72c75f4-e696-471f-9710-a129d064e9d1 upstream=172.17.0.1:8002
 ```
 
-Resultado: `syntax is ok` y `test is successful`.
+Y la instancia deja la línea correspondiente:
 
-### 7.3 Recarga y acceso por el proxy
-
-```bash
-docker compose -f infra/docker-compose.yml exec proxy nginx -s reload
-curl -i http://localhost:18080/api/health
+```text
+production.INFO: probe {"correlation_id":"f72c75f4-e696-471f-9710-a129d064e9d1","timestamp":"2026-12-06T16:22:48+00:00","route":"/api/health","result":"ok","http_status":200,"instance_id":"api-2"}
 ```
 
-Resultado: `HTTP/1.1 200 OK` y cuerpo `{"status":"ok"}`.
+En el `502` generado por NGINX no hay respuesta de Laravel, pero el log conserva el ID de la solicitud. Así, un mismo identificador permite reconstruir el recorrido en el proxy y en la instancia que atendió, y también identificar los casos en los que NGINX respondió sin llegar a la API.
 
-### 7.4 Acceso permitido y accesos restringidos
+## 7. Validación
 
-```bash
-# Permitido: el proxy entrega la API.
-curl -i http://localhost:18080/api/health
+| Comprobación | Resultado |
+|---|---|
+| `docker compose -f infra/docker-compose.4.4.yml --env-file infra/.env config --quiet` | Sin errores |
+| `nginx -t` dentro del proxy | `syntax is ok`, `test is successful` |
+| `nginx -s reload` | Recarga correcta |
+| `php artisan test` en el anfitrión | 2 pruebas, 2 aprobadas, 2 aserciones |
+| `/api/health` sin `INSTANCE_ID` | `200` y cuerpo exacto `{"status":"ok"}` |
+| `/api/health` con `INSTANCE_ID` | `200` y `instance_id` de la instancia |
+| `/api/ready` con PostgreSQL arriba | `200` y `{"ready":true}` |
+| `/api/ready` con PostgreSQL detenido | `503` y `{"ready":false}` |
+| `/api/ready` tras restaurar | `200` y `{"ready":true}` |
+| Cabecera `X-Correlation-ID` | Se conserva y se devuelve |
+| ID generado por Laravel | Aparece en la respuesta y en los logs del proxy y de la API |
+| Balanceo con dos instancias | 10 solicitudes, 10 respuestas `200`, 6 en `api-1` y 4 en `api-2` |
+| Failover con una instancia detenida | 5 solicitudes, 5 respuestas `200`, atendidas por la instancia viva |
+| Recuperación | El reparto vuelve a incluir la instancia restaurada; primera respuesta en `0.174598 s` |
+| Ambas instancias detenidas | `502` de NGINX, sin cuerpo de la API, con el `correlation_id` en el log |
 
-# Restringido: el backend no está publicado en 8000.
-curl -i --connect-timeout 3 http://127.0.0.1:8000/api/health
-
-# Restringido: PostgreSQL no está publicado ni conectado a la red edge.
-docker run --rm --network is803-4-3_edge \
-  curlimages/curl:8.10.1 -v --connect-timeout 3 \
-  telnet://postgres:5432
-
-# Puertos publicados por el compose.
-docker compose -f infra/docker-compose.yml ps
-```
-
-La consulta directa a `127.0.0.1:8000` falla con código 7. La consulta a `postgres:5432` desde el cliente en `edge` falla con código 6 porque el nombre no resuelve en esa red; contra la IP interna falla con código 28 por timeout, ya que no hay ruta entre `edge` e `interna`. El `docker compose ps` muestra que solo el proxy tiene un mapeo de puertos.
-
-### 7.5 Caso de fallo controlado
-
-```bash
-docker compose -f infra/docker-compose.yml stop backend
-curl -i http://localhost:18080/api/health
-
-docker compose -f infra/docker-compose.yml start backend
-sleep 3
-curl -i http://localhost:18080/api/health
-```
-
-Con el backend detenido, NGINX respondió `HTTP/1.1 504 Gateway Time-out`. Al levantarlo de nuevo, la respuesta volvió a `HTTP/1.1 200 OK` con `{"status":"ok"}`.
+No se agregaron pruebas automatizadas ni scripts de prueba. La suite existente se ejecutó para comprobar que los cambios no rompieron el proyecto.
 
 ## 8. Decisiones técnicas
 
-- **Solo el proxy se publica.** Es el único punto de entrada y reduce la superficie expuesta. Backend, PostgreSQL y archivos quedan en la red interna.
-- **Dos redes.** `interna` aísla los servicios de datos; `edge` permite que el proxy reciba tráfico del anfitrión. El proxy es el único servicio conectado a ambas.
-- **Cliente en el anfitrión.** Es la forma más clara de probar `localhost` y los puertos publicados. Para la prueba de PostgreSQL se usó un contenedor `curlimages/curl` en la red `edge`, de modo que la comprobación sale desde fuera de `interna`, que es la condición real del cliente, sin el falso positivo del PostgreSQL local del anfitrión en `127.0.0.1:5432`.
-- **Backend reutilizado.** Se usa el `Dockerfile` de la práctica anterior, que ya instala `pdo_pgsql`, Composer y el servidor de laboratorio. No se duplicó una imagen distinta.
-- **PostgreSQL con volumen.** `postgres_data` evita perder la base al recrear el contenedor. No se publica el puerto.
-- **Servidor de archivos interno.** NGINX sirve `infra/files/` y se resuelve como `archivos:80`; no tiene puerto en el anfitrión.
-- **Puerto del proxy.** Se mantiene `listen 8080` dentro del contenedor y se publica en `18080` por el conflicto del entorno. Es el único cambio respecto al puerto pedido y está aislado en `PROXY_PORT`.
-- **Health estático.** `/api/health` no depende de PostgreSQL para responder; esto permite distinguir la disponibilidad del proceso HTTP de la disponibilidad de la base. La conexión a la base se verificó con `db:show`.
-- **504 en vez de 502.** Al detener el backend, NGINX devolvió `504 Gateway Time-out` y no `502 Bad Gateway`. El 502 corresponde a un rechazo activo del upstream (RST) o a una respuesta inválida; el 504, a que el upstream no responde dentro de `proxy_connect_timeout`. Al detener el contenedor, el nombre `backend` seguía resolviendo a su IP y los paquetes se descartaban sin RST, así que NGINX agotó los 5 s de `proxy_connect_timeout` y devolvió 504. Ambos son fallos de gateway y demuestran la misma dependencia del backend.
+- **Dos sondas con responsabilidades distintas.** `health` mide la vida del proceso y `ready` mide la disponibilidad de PostgreSQL. Mezclarlas haría que un fallo de base pareciera un fallo de la API y provocaría reinicios innecesarios.
+- **`/api/health` compatible hacia atrás.** El `instance_id` solo se agrega si `INSTANCE_ID` está definido. La respuesta base sigue siendo la de 4.1.
+- **Correlación en el middleware, no en cada ruta.** Así cualquier ruta del grupo `api` recibe el identificador y el contexto del log sin repetir código.
+- **ID generado por Laravel cuando falta la cabecera.** El cliente no está obligado a enviar uno, pero siempre recibe un identificador utilizable.
+- **Log seguro.** Se registra la clase de la excepción, no el mensaje ni las credenciales. El cuerpo del `503` tampoco revela detalles.
+- **Dos instancias de la misma imagen.** Se evita duplicar código y se demuestra que el balanceo funciona con procesos equivalentes.
+- **Upstream por `host.docker.internal`.** Permite usar los puertos publicados `8001` y `8002` y probar cada instancia por separado. La alternativa por nombre de servicio queda documentada como mejora para un entorno más cerrado.
+- **Instancias en `interna` y `edge`.** La red interna es para PostgreSQL; la red edge es necesaria para publicar los puertos porque la interna es `internal: true`.
+- **Reutilizar PostgreSQL de 4.3.** No se crea una segunda base ni se duplica el volumen. El fallo de la base se prueba deteniendo el contenedor existente.
+- **`max_fails=1` y `fail_timeout=5s`.** Son valores de laboratorio que hacen visible el failover en pocos segundos. En producción se ajustan según la tolerancia a fallos y la frecuencia de comprobación.
+- **Reintento limitado y sin `non_idempotent`.** Se prioriza no duplicar escrituras sobre reintentar cualquier error.
+- **`502` visible cuando no hay upstream.** Es preferible un error explícito del gateway a una respuesta vacía o a un tiempo de espera largo.
+- **Puerto `18080`.** El `8080` del anfitrión estaba ocupado por un contenedor ajeno. NGINX conserva `listen 8080` dentro del contenedor y solo cambia el puerto publicado.
 
-## 9. Dependencia crítica
+## 9. Límites y advertencias
 
-La dependencia crítica de `/api/` es el **backend**. Si el contenedor `backend` se detiene, el proxy sigue en ejecución pero no puede completar la petición: en la prueba se observó `504 Gateway Time-out`. Al reiniciar el backend, el servicio volvió a responder sin reiniciar el proxy.
-
-PostgreSQL es una dependencia crítica para las rutas que usan la base de datos, pero no para `/api/health`, que es estático. Si PostgreSQL cae, el health puede seguir en 200 y las operaciones de datos fallarían. El servidor de archivos es independiente del backend y del proxy para la ruta `/api/`.
+- **Entorno de laboratorio.** Las instancias usan `php artisan serve`, que no es un servidor de producción. No hay PHP-FPM, HTTPS, límites de conexión ni ajustes de rendimiento.
+- **Sesiones y caché locales.** `SESSION_DRIVER=file` y `CACHE_STORE=file` significan que cada instancia tiene sus propios archivos. Las rutas de las sondas no usan sesión ni caché, pero una aplicación real con estado necesitaría un almacén compartido, por ejemplo Redis o la base, para que el balanceo no rompa la sesión.
+- **Un solo PostgreSQL.** La base es un punto único de fallo. El balanceo de la API no protege contra su caída; para eso harían falta réplicas, respaldo y una estrategia de recuperación.
+- **Sin métricas ni trazas.** La observabilidad se limita a logs en la salida estándar. No se integró Prometheus, OpenTelemetry ni un agregador de logs. El ID de correlación es el mecanismo principal de seguimiento.
+- **Sin comprobaciones activas de NGINX.** `max_fails` y `fail_timeout` son pasivos: NGINX descubre la falla cuando intenta usar la instancia. No hay un health check activo de NGINX OSS en esta configuración.
+- **Tiempos indicativos.** Los `time_total` incluyen el proxy, la red y el arranque en frío. No son una medición de latencia de la base ni un benchmark.
+- **`SELECT 1` es una sonda mínima.** No garantiza esquema, permisos de tablas, latencia ni consistencia. La sección 5.5 detalla sus límites.
+- **El failover no es instantáneo.** Hay una ventana de `fail_timeout` y una primera solicitud que puede pagar el reintento o el arranque de la instancia restaurada.
+- **Un `POST` puede duplicarse en otros niveles.** La configuración actual no habilita `non_idempotent`, pero el cliente, un proxy externo o un cambio futuro podrían reintentar una escritura. Las claves de idempotencia siguen siendo necesarias para operaciones críticas.
+- **Los logs no son inmutables.** Se escriben en la salida estándar del contenedor y dependen de la retención de Docker. En producción se enviarían a un colector central.
 
 ## 10. Dificultades encontradas
 
-- El puerto `8080` del anfitrión estaba ocupado por un contenedor ajeno. Se resolvió publicando el proxy en `18080` sin detener ese contenedor; NGINX conserva `listen 8080` dentro de la red.
-- El anfitrión tiene un PostgreSQL local escuchando en `127.0.0.1:5432`, ajeno a esta práctica, así que una prueba a `localhost:5432` daría un falso positivo. La restricción se comprobó desde la red `edge`: el nombre `postgres` no resuelve y la IP interna no responde, mientras el backend sí conecta por la red `interna`.
-- El backend se construye con contexto en la raíz del repositorio; se añadió `infra/` a `.dockerignore` para no copiar el compose ni los archivos de ejemplo dentro de la imagen.
-- NGINX resuelve `backend` al cargar la configuración. Detener y arrancar el mismo contenedor conserva la IP; si el contenedor se recrea, hay que recargar o reiniciar el proxy para que resuelva el nombre de nuevo.
+- **El `8080` del anfitrión estaba ocupado.** Se publicó el proxy en `18080` y se mantuvo el puerto interno. El compose permite cambiarlo con `PROXY_PORT`.
+- **`localhost` dentro del contenedor no es el anfitrión.** Fue necesario usar `host.docker.internal` y `extra_hosts: host-gateway` para que NGINX alcanzara los puertos publicados.
+- **La red interna no publica puertos.** Al dejar las instancias solo en `is803-4-3_interna`, los puertos `8001` y `8002` no respondían aunque el compose declarara el mapeo. Se agregó `edge` y se verificó con `docker inspect` que `NetworkSettings.Ports` quedara poblado.
+- **El round-robin no es una alternancia global.** La prueba mostró seis solicitudes a una instancia y cuatro a la otra. Se explicó por los contadores por worker y se ajustó la interpretación de la prueba.
+- **El primer reintento no es visible para el cliente.** La solicitud que encontró `api-1` caída recibió `200`, pero el log de NGINX mostró el `Connection refused` y el reintento. Sin revisar el log, el fallo habría pasado desapercibido.
+- **La recuperación no es instantánea.** Después de restaurar `api-1`, `fail_timeout=5s` la mantuvo fuera un tiempo. Hubo que esperar y repetir las solicitudes para verla de nuevo en el reparto.
+- **La imagen no incluye dependencias de desarrollo.** `php artisan test` se ejecutó en el anfitrión, no dentro del contenedor, porque la imagen se construye con `--no-dev`.
+- **Los logs del proxy necesitaban el ID generado.** Con `$http_x_correlation_id` solo se veía el ID enviado por el cliente. Se agregó un `map` que prefiere `$sent_http_x_correlation_id`, de modo que también se registra el UUID generado por Laravel.
+- **El `502` y el `504` tienen causas distintas.** El rechazo activo de la conexión produce `502`; la falta de respuesta dentro del timeout produce `504`. La diferencia se documentó para no atribuir ambos al mismo problema.
 
-## 11. Correspondencia con la guía y el enunciado
+## 11. Contribución individual
 
-| Requisito | Dónde se cumple |
-|---|---|
-| Cinco componentes diferenciados | Diagrama y tabla de la sección 2 y 3. |
-| Cliente documentado | Sección 3: equipo anfitrión con `curl`; cliente auxiliar para la prueba de red. |
-| Proxy NGINX único publicado | Sección 3 y 4; `docker compose ps` en evidencias. |
-| Backend Laravel en red interna | Sección 3 y 7.1; sin `ports` en el compose. |
-| PostgreSQL en red interna | Secciones 3 y 7.1; `db:show` en evidencias. |
-| Servidor de archivos en red interna | Sección 3; prueba desde `proxy` y `backend`. |
-| Configuración del proxy | Sección 4; `infra/nginx/proxy.conf`. |
-| Validación con `nginx -t` | Sección 7.2 y evidencias. |
-| Recarga de NGINX | Sección 7.3 y evidencias. |
-| `/api/health` por el proxy | Sección 7.3; HTTP 200 y cuerpo exacto. |
-| Acceso permitido al backend | Sección 7.4; 200 por el proxy. |
-| Puerto de PostgreSQL restringido | Sección 7.4; sin publicación, `postgres` no resuelve en `edge` y la IP interna no tiene ruta. |
-| Backend no accesible directo | Sección 7.4; código 7 en `127.0.0.1:8000`. |
-| Puertos publicados en `compose ps` | Sección 7.4 y evidencias. |
-| Caso de fallo controlado | Sección 7.5 y evidencias. |
-| Variables sin secretos | Sección 5; plantilla ficticia y `.env` ignorado. |
-| Diagrama en Mermaid | Sección 2. |
-| Dependencia crítica explicada | Sección 9. |
-| Sin pruebas automatizadas ni scripts | Solo comandos manuales en la documentación. |
+La práctica fue realizada de forma individual por **Bryan Arteaga**. El trabajo incluyó el diseño de las sondas, el middleware de correlación, el esquema de logs, la configuración de las dos instancias, el upstream de NGINX, la validación de la topología, la ejecución de las comprobaciones manuales y la documentación de resultados.
 
-## 12. Contribución individual
-
-La práctica fue realizada de forma individual por **Bryan Arteaga**. El trabajo incluyó el diseño de la arquitectura, la creación del compose y la configuración de NGINX, la construcción del backend, la ejecución de las comprobaciones manuales y la documentación de resultados.
-
-El repositorio quedó en la rama `practica-infra-proxy`. La documentación no contiene contraseñas, `APP_KEY` ni el archivo `infra/.env`.
+El repositorio quedó en la rama `practica-4-4`. La documentación no contiene contraseñas, `<APP_KEY>`, tokens ni el contenido de `infra/.env`.
