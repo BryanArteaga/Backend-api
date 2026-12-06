@@ -1,14 +1,3 @@
-# Laboratorio 4.3 — IS-803
-# Arquitectura de cinco componentes con un único punto de entrada publicado.
-#
-# Red:
-# - interna: red de compose con `internal: true`; solo se ven por nombre los
-#   servicios backend, postgres y archivos, además del proxy.
-# - edge: red de salida para publicar únicamente el proxy al anfitrión.
-#
-# Secretos: APP_KEY, POSTGRES_PASSWORD y el resto de valores reales viven en
-# infra/.env, ignorado por Git. No se declaran valores reales aquí.
-
 name: is803-4-3
 
 services:
