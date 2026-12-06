@@ -17,6 +17,19 @@ return [
 
     /*
     |--------------------------------------------------------------------------
+    | Instance identifier
+    |--------------------------------------------------------------------------
+    |
+    | Identificador opcional de la instancia para el balanceo de la práctica
+    | 4.4. Si no se define, /api/health mantiene la forma {"status":"ok"} de
+    | la práctica 4.1.
+    |
+    */
+
+    'instance_id' => env('INSTANCE_ID'),
+
+    /*
+    |--------------------------------------------------------------------------
     | Application Environment
     |--------------------------------------------------------------------------
     |

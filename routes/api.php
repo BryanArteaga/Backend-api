@@ -1,12 +1,12 @@
 <?php
 
+use App\Http\Controllers\ProbeController;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Route;
 
-// Verificación de salud usada por la práctica 4.1 (sin autenticación).
-Route::get('/health', function () {
-    return response()->json(['status' => 'ok'], 200);
-});
+// Sondas de la práctica 4.4: vida del proceso y disponibilidad de PostgreSQL.
+Route::get('/health', [ProbeController::class, 'health']);
+Route::get('/ready', [ProbeController::class, 'ready']);
 
 Route::get('/user', function (Request $request) {
     return $request->user();
