@@ -16,6 +16,7 @@ node_modules
 tests
 phpunit.xml
 docs
+infra
 README.md
 .editorconfig
 .npmrc

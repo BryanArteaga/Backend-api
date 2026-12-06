@@ -1,559 +1,291 @@
-# Práctica 4.1 — Arquitecturas de ejecución y aislamiento de procesos
+# Práctica 4.3 — Gestión de configuraciones y aprovisionamiento de entornos
 
-**Estudiante:** Bryan Arteaga  
-**Asignatura:** IS-803  
-**Grupo:** 03  
-**Tema:** 4.1 Arquitecturas de ejecución y aislamiento de procesos  
-**Fecha:** 5 de diciembre de 2026  
-**Repositorio:** `Backend-api` (rama `practica-4.1`)
-
-> Este documento es el informe de la práctica. Por indicación de la entrega, toda la documentación se mantiene en Markdown dentro de `docs/`; el PDF se obtiene a partir de este archivo. Las evidencias manuales, con comandos y salidas, están en `docs/EVIDENCIAS_PRUEBAS_MANUALES.md`.
+- **Asignatura:** IS-803
+- **Grupo de la guía:** 05
+- **Tema:** 4.3 Gestión de configuraciones y aprovisionamiento de entornos
+- **Modalidad:** individual
+- **Estudiante:** Bryan Arteaga
+- **Repositorio:** `Backend-api`
+- **Rama:** `practica-infra-proxy`
 
 ## 1. Descripción
 
-El objetivo fue contenerizar la API Laravel del repositorio, verificar el endpoint `GET /api/health`, construir una imagen Docker reproducible y arrancar dos contenedores de esa misma imagen con puertos distintos en el equipo anfitrión. Después se detuvo una instancia y se comprobó que la otra seguía respondiendo, para demostrar el aislamiento de procesos, puertos y ciclo de vida.
+La práctica monta un entorno de cinco componentes con Docker Compose: un cliente, un proxy inverso NGINX, la API Laravel, PostgreSQL y un servidor de archivos. El proxy es el único servicio publicado al equipo anfitrión; el backend, la base de datos y los archivos quedan en una red interna de Compose y se resuelven por nombre de servicio.
 
-La imagen se llama `is803-api:v1`. Los contenedores son `api-a` (host `8000`) y `api-b` (host `8001`). Ambos escuchan en el puerto `8000` dentro de su propio contenedor.
+El objetivo es demostrar tres cosas:
 
-## 2. Requisitos y entorno usado
+1. El backend responde a `GET /api/health` desde la red interna antes de configurar el proxy.
+2. NGINX valida su configuración y publica `/api/health` como único punto de entrada.
+3. El cliente puede usar el proxy, pero no acceder directamente al backend ni al puerto de PostgreSQL.
 
-| Herramienta | Versión observada |
-|---|---|
-| Docker Engine | 29.10.1 |
-| PHP del anfitrión | 8.5.13 |
-| Composer | 2.10.3 |
-| Laravel | 13.31.0 |
-| curl | incluido en el sistema |
+> **Puerto del proxy.** La guía pide el puerto `8080` en el anfitrión. En este equipo el `8080` estaba ocupado por un contenedor ajeno a la práctica, así que el proxy se publica en `18080` para no detenerlo. NGINX sigue escuchando en `8080` dentro del contenedor; solo cambia el puerto del anfitrión. Si `8080` está libre, basta con poner `PROXY_PORT=8080` en `infra/.env`.
 
-La aplicación se ejecutó fuera del contenedor con `php artisan serve` y dentro del contenedor con la imagen `php:8.4-cli`. El anfitrión tiene PHP 8.5, pero la imagen usa 8.4 porque es la versión compatible más cercana al requisito del proyecto, como se explica en la sección 4.
+## 2. Diagrama de la arquitectura
 
-## 3. Estructura de los entregables
+```mermaid
+flowchart LR
+    C["Cliente<br/>equipo anfitrión<br/>curl"]
+    P["Proxy inverso NGINX<br/>servicio: proxy<br/>escucha 8080<br/>publicado: 18080"]
+    B["Backend Laravel<br/>servicio: backend<br/>8000/tcp"]
+    D[("PostgreSQL<br/>servicio: postgres<br/>5432/tcp")]
+    F["Servidor de archivos<br/>servicio: archivos<br/>80/tcp"]
 
-| Archivo | Función |
-|---|---|
-| `Dockerfile` | Define la imagen de laboratorio, las extensiones, Composer, el puerto y el comando de arranque. |
-| `.dockerignore` | Excluye secretos, dependencias del anfitrión, logs, bases locales y artefactos de desarrollo del contexto de build. |
-| `.env.docker.example` | Plantilla de variables de entorno con valores ficticios; no contiene secretos reales. |
-| `.gitignore` | Incluye `.env.docker` para que el archivo con la clave real no se versione. |
-| `routes/api.php` | Contiene la ruta pública `GET /api/health`. |
-| `docs/README.md` | Este informe. |
-| `docs/EVIDENCIAS_PRUEBAS_MANUALES.md` | Único archivo de evidencias manuales, con comandos y salidas. |
+    C -->|"HTTP :18080"| P
+    P -->|"proxy_pass /api/<br/>backend:8000"| B
+    B -.->|"conexión PDO<br/>postgres:5432"| D
+    P -.->|"red interna<br/>sin ruta publicada"| F
 
-## 4. Verificación del backend fuera del contenedor
+    subgraph RED_INTERNA["Red interna de Compose (internal: true)"]
+        B
+        D
+        F
+    end
 
-Primero se comprobó que el proyecto no tenía la ruta `/api/health`. Se agregó en `routes/api.php`, sin autenticación y con la forma exacta solicitada:
-
-```php
-Route::get('/health', function () {
-    return response()->json(['status' => 'ok'], 200);
-});
+    subgraph RED_EDGE["Red edge"]
+        P
+    end
 ```
 
-La ruta se verificó con:
+**Ruta de una solicitud a `/api/health`:**
 
-```bash
-php artisan route:list --path=api/health
-php artisan serve --host=127.0.0.1 --port=8000
-curl -sS -i http://127.0.0.1:8000/api/health
-```
+1. El cliente ejecuta `curl -i http://localhost:18080/api/health`.
+2. Docker entrega la conexión al contenedor `proxy` en el puerto interno `8080`.
+3. NGINX aplica `location /api/` y hace `proxy_pass http://backend:8000`.
+4. El backend Laravel atiende la ruta y responde `{"status":"ok"}` con HTTP 200.
+5. La respuesta vuelve por el proxy al cliente.
 
-Resultado observado:
+`/api/health` es una ruta estática y no consulta la base de datos. La conexión a PostgreSQL se comprobó aparte con `php artisan db:show`; las rutas que sí usen Eloquent seguirían el tramo `backend:8000 → postgres:5432`.
 
-```text
- HTTP/1.1 200 OK
- Host: 127.0.0.1:8000
- Connection: close
- X-Powered-By: PHP/8.5.13
- Cache-Control: no-cache, private
- Date: Sun, 06 Dec 2026 04:11:31 GMT
- Content-Type: application/json
- Access-Control-Allow-Origin: *
+## 3. Componentes, nombres y puertos
 
- {"status":"ok"}
-```
+Los valores de IP se obtuvieron con `docker inspect` sobre los contenedores reales del compose.
 
-El servidor local se detuvo después de la prueba para liberar el puerto `8000` antes de arrancar los contenedores.
-
-## 5. Elección de la imagen base
-
-`composer.json` exige `php: ^8.3` y Laravel 13.31.0 también declara `php: ^8.3`. La guía sugiere `php:8.3-cli`, pero esa imagen no sirve con el `composer.lock` actual:
-
-```text
-composer.json require.php: ^8.3
-symfony/console v8.1.6 exige php >=8.4.1
-laravel/framework v13.31.0 php ^8.3
-```
-
-El lock resuelve `symfony/console v8.1.6`, que requiere PHP `>= 8.4.1`; además hay 16 paquetes con esa misma exigencia. Por eso se eligió `php:8.4-cli`, la versión más cercana compatible. La imagen final reportó PHP 8.4.28 en la cabecera `X-Powered-By`.
-
-Extensiones instaladas:
-
-- `pdo_pgsql`: el `.env` local del proyecto usa `DB_CONNECTION=pgsql`.
-- `pdo_sqlite`: `.env.example` y el `.env.docker` de laboratorio usan SQLite, lo que permite que los contenedores no dependan de un servidor externo.
-- No se instaló `pdo_mysql` porque ninguna configuración del repositorio usa MySQL.
-
-Dependencias del sistema: `libpq-dev` para PostgreSQL, `libsqlite3-dev` para SQLite y `unzip` para que Composer pueda extraer paquetes. Composer se copia desde la imagen oficial `composer:2`.
-
-## 6. Dockerfile comentado
-
-```dockerfile
-# Dockerfile de LABORATORIO para la API Laravel (práctica 4.1, IS-803).
-# La imagen solo contiene código y dependencias; las variables y secretos se
-# inyectan en tiempo de ejecución con `docker run --env-file .env.docker`.
-
-# Imagen base elegida: PHP 8.4 CLI. La guía sugiere php:8.3-cli, pero el
-# composer.lock de este proyecto resuelve symfony/console v8.1.6, que exige
-# PHP >= 8.4.1. composer.json pide PHP ^8.3 y Laravel 13.31 admite 8.3+,
-# por lo que 8.4 es la versión más cercana compatible.
-FROM php:8.4-cli
-
-# Dependencias del sistema necesarias para compilar las extensiones de base de
-# datos y para que Composer pueda descomprimir paquetes.
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends \
-        libpq-dev \
-        libsqlite3-dev \
-        unzip \
-    && rm -rf /var/lib/apt/lists/*
-
-# Extensiones PHP:
-# - pdo_pgsql: el .env local del proyecto usa DB_CONNECTION=pgsql.
-# - pdo_sqlite: el .env.example y el .env.docker de laboratorio usan SQLite,
-#   de modo que los contenedores no dependan de un servidor externo.
-RUN docker-php-ext-install -j"$(nproc)" pdo_pgsql pdo_sqlite
-
-# Composer se copia desde su imagen oficial; no se guardan credenciales.
-COPY --from=composer:2 /usr/bin/composer /usr/bin/composer
-
-# Composer se ejecuta como root dentro de la imagen de laboratorio.
-ENV COMPOSER_ALLOW_SUPERUSER=1 \
-    COMPOSER_NO_INTERACTION=1
-
-# Directorio de trabajo de la aplicación.
-WORKDIR /app
-
-# Se copia el código. .dockerignore deja fuera .env, .env.*, .git, vendor,
-# node_modules, logs, bases SQLite y archivos de credenciales.
-COPY . /app
-
-# Las dependencias se instalan DENTRO de la imagen para que vendor no dependa
-# de la máquina anfitriona. --no-dev omite PHPUnit/Pest y herramientas de
-# desarrollo; --optimize-autoloader genera un autoloader apto para ejecución.
-RUN composer install --no-dev --optimize-autoloader --prefer-dist \
-    && mkdir -p storage/logs storage/framework/cache storage/framework/sessions storage/framework/views bootstrap/cache
-
-# Puerto que usa el servidor embebido de Laravel dentro del contenedor.
-EXPOSE 8000
-
-# Servidor SOLO para laboratorio. En producción se debe usar un servidor
-# adecuado (por ejemplo, PHP-FPM detrás de Nginx o FrankenPHP) y no artisan serve.
-CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000"]
-```
-
-## 7. Cómo se instalan las dependencias
-
-Las dependencias de PHP se instalan en dos capas:
-
-1. **Sistema:** `apt-get` instala `libpq-dev`, `libsqlite3-dev` y `unzip`.
-2. **PHP:** `docker-php-ext-install` compila `pdo_pgsql` y `pdo_sqlite`.
-3. **Aplicación:** `composer install --no-dev --optimize-autoloader --prefer-dist` se ejecuta dentro de `/app`.
-
-La decisión de ejecutar Composer dentro de la imagen evita que `vendor/` dependa de la máquina anfitriona y hace que la imagen sea reproducible. `--no-dev` excluye PHPUnit, Pest, Pint y otras herramientas de desarrollo. No se copia el `vendor/` local porque `.dockerignore` lo excluye.
-
-## 8. Puerto expuesto y arranque
-
-`EXPOSE 8000` documenta el puerto interno. El comando de arranque es:
-
-```dockerfile
-CMD ["php", "artisan", "serve", "--host=0.0.0.0", "--port=8000"]
-```
-
-`--host=0.0.0.0` es necesario para que el servidor acepte conexiones desde fuera del contenedor. `artisan serve` es un servidor de laboratorio; en producción se debe usar PHP-FPM con Nginx, FrankenPHP u otro servidor preparado para concurrencia y seguridad.
-
-Los dos contenedores usan el mismo puerto interno `8000`, pero se publican en puertos distintos del anfitrión:
-
-- `api-a`: `-p 8000:8000`
-- `api-b`: `-p 8001:8000`
-
-## 9. Variables de entorno
-
-La imagen no incluye `.env` ni claves. La plantilla `.env.docker.example` contiene valores ficticios y deja `APP_KEY` vacía. El archivo real se genera así, sin mostrar la clave:
-
-```bash
-cp .env.docker.example .env.docker
-php artisan key:generate --env=docker
-```
-
-`--env=docker` hace que Laravel use `.env.docker` como archivo de entorno y escriba allí la clave. `.env.docker` está en `.gitignore`, por lo que no se versiona.
-
-En ejecución, las variables se pasan con `--env-file .env.docker`. Las principales son:
-
-| Variable | Uso en la práctica |
-|---|---|
-| `APP_ENV=production` | Entorno de ejecución del contenedor. |
-| `APP_KEY` | Clave generada localmente; no se documenta ni se versiona. |
-| `APP_DEBUG=false` | Evita mostrar detalles internos en las respuestas. |
-| `DB_CONNECTION=sqlite` | Base autocontenida para el laboratorio. |
-| `DB_DATABASE=/app/database/database.sqlite` | Ruta interna de la base SQLite. |
-| `SESSION_DRIVER=file`, `CACHE_STORE=file` | Evitan que `/api/health` dependa de la base. |
-| `LOG_CHANNEL=stderr` | Laravel usa el canal `stderr` de `config/logging.php` (`php://stderr`); los logs se ven con `docker logs api-a`. |
-| `APP_INSTANCE=lab` | Marcador opcional; no altera la respuesta de `/api/health`. |
-
-`/api/health` no consulta la base de datos ni la sesión, así que responde aunque no exista el archivo SQLite. Esto es intencional para que la prueba de salud mida disponibilidad del proceso HTTP y no la configuración de persistencia.
-
-## 10. Exclusiones del contexto de build (`.dockerignore`)
-
-| Patrón | Justificación |
-|---|---|
-| `.env`, `.env.*` | Evitan enviar el entorno local, `.env.docker` y cualquier variante con secretos. Las variables se pasan con `--env-file`. |
-| `.git`, `.gitignore`, `.gitattributes` | Metadatos de Git que no se necesitan para ejecutar la aplicación. |
-| `vendor` | Se reconstruye dentro de la imagen con Composer; copiar el del anfitrión rompe la reproducibilidad. |
-| `node_modules` | Dependencias de JavaScript del anfitrión; la API no las necesita para `artisan serve`. |
-| `tests`, `phpunit.xml` | La práctica no usa pruebas automatizadas y no se requieren en la imagen. |
-| `docs`, `README.md`, `.editorconfig`, `.npmrc` | Documentación y configuración de desarrollo; `.npmrc` podría contener configuración de registro. |
-| `public/build`, `public/hot` | Artefactos de compilación de Vite y archivo de recarga en caliente, propios del desarrollo. |
-| `storage/logs/*` | Logs locales del anfitrión; el contenedor usa `LOG_CHANNEL=stderr` y la imagen no debe incluir logs. |
-| `database/*.sqlite` | Bases de datos locales con posibles datos; los datos no se empaquetan. |
-| `bootstrap/cache/*.php` | Cachés generadas que se reconstruyen al instalar dependencias. |
-| `auth.json`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `credentials*`, `secrets*`, `.aws`, `.ssh`, `.docker` | Patrones de archivos que podrían contener credenciales o claves privadas. |
-
-`.env.docker` no se lista por separado porque `.env.*` ya lo excluye.
-
-## 11. Construcción de la imagen
-
-```bash
-docker build -t is803-api:v1 .
-docker images is803-api:v1
-```
-
-Resultado observado:
-
-```text
-Successfully built b01456c025a6
-Successfully tagged is803-api:v1
-
-IMAGE          ID             DISK USAGE   CONTENT SIZE   EXTRA
-is803-api:v1   b01456c025a6        872MB          208MB
-```
-
-La imagen contiene `vendor/` generado dentro del contenedor y no contiene `.env` ni `.env.docker`.
-
-## 12. Verificación de que la imagen no contiene secretos
-
-```bash
-docker run --rm is803-api:v1 ls -la /app
-docker run --rm is803-api:v1 sh -c 'find /app -maxdepth 1 -name ".env*" -print'
-docker run --rm is803-api:v1 sh -c 'test ! -e /app/.env && test ! -e /app/.env.docker && echo "OK: sin .env ni .env.docker en la imagen"'
-```
-
-Resultado observado:
-
-```text
-total 372
-drwxr-xr-x  1 root root   4096 Dec  6 04:13 .
-drwxr-xr-x  1 root root   4096 Dec  6 04:14 ..
--rw-r--r--  1 root root    783 Dec  6 04:12 .dockerignore
--rw-r--r--  1 root root   2329 Dec  6 04:12 Dockerfile
-drwxr-xr-x  5 root root   4096 Aug 25 16:26 app
--rwxr-xr-x  1 root root    425 Aug 25 16:26 artisan
-drwxr-xr-x  1 root root   4096 Aug 25 16:26 bootstrap
--rw-r--r--  1 root root   2713 Sep  8 16:10 composer.json
--rw-r--r--  1 root root 310255 Sep  8 16:10 composer.lock
-drwxr-xr-x  2 root root   4096 Sep  8 16:10 config
-drwxr-xr-x  5 root root   4096 Sep  8 16:28 database
--rw-r--r--  1 root root    461 Aug 25 16:26 package.json
-drwxr-xr-x  2 root root   4096 Aug 25 16:26 public
-drwxr-xr-x  5 root root   4096 Aug 25 16:26 resources
-drwxr-xr-x  2 root root   4096 Sep  8 16:10 routes
-drwxr-xr-x  5 root root   4096 Aug 25 16:26 storage
-drwxr-xr-x 28 root root   4096 Dec  6 04:13 vendor
--rw-r--r--  1 root root    632 Aug 25 16:26 vite.config.js
-
-OK: sin .env ni .env.docker en la imagen
-```
-
-El comando `find` no imprimió ninguna ruta, lo que confirma que no hay archivos `.env*` en la raíz de `/app`.
-
-## 13. Dos contenedores desde la misma imagen
-
-```bash
-docker run -d --name api-a -p 8000:8000 --env-file .env.docker is803-api:v1
-docker run -d --name api-b -p 8001:8000 --env-file .env.docker is803-api:v1
-docker ps --filter name=api- --format 'table {{.Names}}\t{{.ID}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
-```
-
-Resultado observado:
-
-```text
-NAMES     CONTAINER ID   IMAGE          STATUS         PORTS
-api-b     c9a691b04cb6   is803-api:v1   Up 3 seconds   0.0.0.0:8001->8000/tcp, [::]:8001->8000/tcp
-api-a     3e4352450100   is803-api:v1   Up 3 seconds   0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp
-```
-
-## 14. Consulta de `/api/health` antes de detener nada
-
-```bash
-curl -sS -i http://localhost:8000/api/health
-curl -sS -i http://localhost:8001/api/health
-```
-
-Resultado observado:
-
-```text
-HTTP/1.1 200 OK
-Host: localhost:8000
-Connection: close
-X-Powered-By: PHP/8.4.28
-Cache-Control: no-cache, private
-Date: Sun, 06 Dec 2026 04:14:49 GMT
-Content-Type: application/json
-Access-Control-Allow-Origin: *
-
-{"status":"ok"}
-```
-
-```text
-HTTP/1.1 200 OK
-Host: localhost:8001
-Connection: close
-X-Powered-By: PHP/8.4.28
-Cache-Control: no-cache, private
-Date: Sun, 06 Dec 2026 04:14:49 GMT
-Content-Type: application/json
-Access-Control-Allow-Origin: *
-
-{"status":"ok"}
-```
-
-Ambas instancias respondieron `200` con el mismo cuerpo `{"status":"ok"}`.
-
-## 15. Cómo se distinguieron las dos instancias
-
-No se cambió la forma del JSON de `/api/health`. La distinción se hizo por metadatos de Docker:
-
-```bash
-docker ps --filter name=api- --format 'table {{.Names}}\t{{.ID}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
-docker port api-a
-docker port api-b
-docker inspect -f '{{.Name}} | ID={{.Id}} | IP={{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}} | Ports={{json .NetworkSettings.Ports}}' api-a api-b
-docker top api-a -o pid,cmd
-docker top api-b -o pid,cmd
-```
-
-Resultado observado:
-
-```text
-8000/tcp -> 0.0.0.0:8000
-8000/tcp -> [::]:8000
-8000/tcp -> 0.0.0.0:8001
-8000/tcp -> [::]:8001
-
-/api-a | ID=3e435245010004d19043d1654ac95c1271c1b5731ca8b3ec8fc3a18acae69a9a | IP=172.17.0.2 | Ports={"8000/tcp":[{"HostIp":"0.0.0.0","HostPort":"8000"},{"HostIp":"::","HostPort":"8000"}]}
-/api-b | ID=c9a691b04cb6bda2d206e0ef8640f9f6c06ea79796a0ac6e37f18fb78c696107 | IP=172.17.0.3 | Ports={"8000/tcp":[{"HostIp":"0.0.0.0","HostPort":"8001"},{"HostIp":"::","HostPort":"8001"}]}
-
-PID                 CMD
-29537               php artisan serve --host=0.0.0.0 --port=8000
-29636               /usr/local/bin/php -S 0.0.0.0:8000 /app/vendor/laravel/framework/src/Illuminate/Foundation/Console/../resources/server.php
-PID                 CMD
-29626               php artisan serve --host=0.0.0.0 --port=8000
-29672               /usr/local/bin/php -S 0.0.0.0:8000 /app/vendor/laravel/framework/src/Illuminate/Foundation/Console/../resources/server.php
-```
-
-| Instancia | Contenedor | ID corto | Puerto del anfitrión | Puerto interno | IP interna | Procesos |
+| Componente | Servicio / contenedor | Función | Red y nombre | IP real | Puerto interno | Puerto publicado |
 |---|---|---|---|---|---|---|
-| A | `api-a` | `3e4352450100` | `8000` | `8000/tcp` | `172.17.0.2` | PIDs 29537 y 29636 |
-| B | `api-b` | `c9a691b04cb6` | `8001` | `8000/tcp` | `172.17.0.3` | PIDs 29626 y 29672 |
+| Cliente | equipo anfitrión | Ejecuta `curl` y las comprobaciones manuales | Fuera de Compose | `127.0.0.1` | — | — |
+| Proxy inverso | `proxy` / `is803-4-3-proxy-1` | Único punto de entrada; reenvía `/api/` al backend | `is803-4-3_interna` y `is803-4-3_edge` | `172.19.0.5` y `172.20.0.2` | `8080/tcp` | `18080` |
+| Backend | `backend` / `is803-4-3-backend-1` | API Laravel; atiende `/api/health` y las rutas de la aplicación | `is803-4-3_interna` como `backend` | `172.19.0.4` | `8000/tcp` | Ninguno |
+| Base de datos | `postgres` / `is803-4-3-postgres-1` | PostgreSQL 16; datos de la aplicación | `is803-4-3_interna` como `postgres` | `172.19.0.3` | `5432/tcp` | Ninguno |
+| Servidor de archivos | `archivos` / `is803-4-3-archivos-1` | NGINX que sirve un directorio de ejemplo | `is803-4-3_interna` como `archivos` | `172.19.0.2` | `80/tcp` | Ninguno |
 
-Cada contenedor tiene su propio ID, su propia dirección IP, su propio proceso `artisan serve` y su propio mapeo de puertos. El nombre, el ID, el puerto del anfitrión y `docker inspect` permiten identificar cuál es cuál sin modificar la respuesta de la API. Si se quisiera añadir un marcador, se podría usar `-e APP_INSTANCE=api-a` o `-e APP_INSTANCE=api-b`; no se hizo porque no era necesario y la respuesta debía permanecer idéntica.
+La red `is803-4-3_interna` tiene `internal: true`. El proxy está conectado también a `is803-4-3_edge` para poder publicar el puerto y recibir tráfico del anfitrión. Los demás servicios no están en `edge`.
 
-## 16. Detener `api-b` y comprobar el aislamiento
+## 4. Configuración del proxy
+
+Archivo: `infra/nginx/proxy.conf`.
+
+```nginx
+server {
+    listen 8080;
+    server_name _;
+
+    location /api/ {
+        proxy_pass http://backend:8000;
+
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Request-ID $request_id;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        proxy_connect_timeout 5s;
+        proxy_read_timeout 30s;
+    }
+}
+```
+
+`proxy_pass http://backend:8000` usa el nombre del servicio y el puerto interno. El backend no necesita publicar `8000` al anfitrión: el puerto queda expuesto solo dentro de la red de Compose. El `EXPOSE 8000` del Dockerfile documenta el puerto interno, pero no crea un mapeo al anfitrión.
+
+## 5. Variables de entorno
+
+La plantilla versionada es `infra/.env.example`, con valores ficticios. El archivo real `infra/.env` está ignorado por Git y no se incluye en la entrega.
+
+| Variable | Valor de ejemplo / uso |
+|---|---|
+| `APP_KEY` | `<APP_KEY>`; se genera localmente y no se documenta. |
+| `PROXY_PORT` | `18080`; puerto del anfitrión para el proxy. |
+| `POSTGRES_DB` | `laravel` |
+| `POSTGRES_USER` | `laravel` |
+| `POSTGRES_PASSWORD` | `<POSTGRES_PASSWORD>`; se genera localmente y no se documenta. |
+| `DB_CONNECTION` | `pgsql` |
+| `DB_HOST` | `postgres` |
+| `DB_PORT` | `5432` |
+| `DB_DATABASE` | `${POSTGRES_DB}` |
+| `DB_USERNAME` | `${POSTGRES_USER}` |
+| `DB_PASSWORD` | `${POSTGRES_PASSWORD}` |
+| `SESSION_DRIVER` | `file` |
+| `CACHE_STORE` | `file` |
+| `LOG_CHANNEL` | `stderr` |
+
+`APP_KEY`, `POSTGRES_PASSWORD` y las credenciales reales viven solo en `infra/.env`. El compose las inyecta en el backend y en PostgreSQL; no se copian a la imagen.
+
+## 6. Cómo levantar el entorno
+
+Requisitos: Docker con Compose v2, conexión para construir la imagen y el puerto `18080` libre.
 
 ```bash
-docker stop api-b
-docker ps -a --filter name=api- --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Ports}}'
-curl -sS -i http://localhost:8000/api/health
-curl -sS -i http://localhost:8001/api/health
+cd "$(git rev-parse --show-toplevel)"
+
+# 1. Crear el archivo local de variables.
+cp infra/.env.example infra/.env
+
+# 2. Generar los valores reales y escribirlos en infra/.env con un editor.
+#    No imprimir ni versionar esos valores.
+#    APP_KEY: una clave base64 de 32 bytes aleatorios.
+#    POSTGRES_PASSWORD: una contraseña aleatoria.
+
+# 3. Comprobar que el compose es válido.
+docker compose -f infra/docker-compose.yml config --quiet
+
+# 4. Construir el backend y levantar los cinco componentes.
+docker compose -f infra/docker-compose.yml up -d --build
+
+# 5. Ver el estado y los puertos publicados.
+docker compose -f infra/docker-compose.yml ps
 ```
 
-Resultado observado:
+El compose construye el backend con el `Dockerfile` de la raíz del repositorio y lo etiqueta como `is803-api:4.3`. El volumen `is803-4-3_postgres_data` conserva los datos de PostgreSQL entre reinicios.
 
-```text
-api-b
-```
-
-```text
-NAMES     CONTAINER ID   STATUS                                PORTS
-api-b     c9a691b04cb6   Exited (137) Less than a second ago   
-api-a     3e4352450100   Up 21 seconds                         0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp
-```
-
-`api-a` siguió respondiendo:
-
-```text
-HTTP/1.1 200 OK
-Host: localhost:8000
-Connection: close
-X-Powered-By: PHP/8.4.28
-Cache-Control: no-cache, private
-Date: Sun, 06 Dec 2026 04:15:03 GMT
-Content-Type: application/json
-Access-Control-Allow-Origin: *
-
-{"status":"ok"}
-```
-
-`api-b` falló porque ya no había ningún proceso escuchando en el puerto publicado `8001`:
-
-```text
-curl: (7) Failed to connect to localhost port 8001 after 1 ms: Could not connect to server
-```
-
-El código de salida de `curl` fue `7` (no se pudo conectar). El contenedor quedó con `Exited (137)`. Se confirmó con `docker inspect` y con `/proc/1` que `php artisan serve` es el PID 1 del contenedor. Docker envía `SIGTERM` al PID 1, pero `artisan serve` no tiene registrado un manejador para esa señal: Laravel solo instala el trap de señales si la extensión `pcntl` está disponible, y la imagen no la incluye. Además, en Linux el PID 1 no aplica por sí solo la acción por defecto de `SIGTERM`. Docker espera el tiempo de gracia (10 s por defecto) y luego envía `SIGKILL`, que no se puede capturar; de ahí el código `128 + 9 = 137`. Esto no afectó a `api-a`. Mejora opcional: instalar `pcntl`, usar `docker run --init` o un entrypoint que reenvíe señales; no se cambió el Dockerfile.
-
-Esto demuestra el aislamiento: cada contenedor tiene su propio proceso, su propio espacio de red, su propio puerto interno y su propio ciclo de vida. Detener `api-b` no detuvo el proceso de `api-a` ni afectó su puerto `8000`. La imagen compartida tampoco se modificó.
-
-## 17. Reiniciar `api-b`
+Para detener el entorno sin borrar el volumen:
 
 ```bash
-docker start api-b
-docker ps --filter name=api- --format 'table {{.Names}}\t{{.ID}}\t{{.Status}}\t{{.Ports}}'
-curl -sS -i http://localhost:8001/api/health
+docker compose -f infra/docker-compose.yml down
 ```
 
-Resultado observado:
-
-```text
-api-b
-```
-
-```text
-NAMES     CONTAINER ID   STATUS              PORTS
-api-b     c9a691b04cb6   Up 3 seconds        0.0.0.0:8001->8000/tcp, [::]:8001->8000/tcp
-api-a     3e4352450100   Up About a minute   0.0.0.0:8000->8000/tcp, [::]:8000->8000/tcp
-```
-
-```text
-HTTP/1.1 200 OK
-Host: localhost:8001
-Connection: close
-X-Powered-By: PHP/8.4.28
-Cache-Control: no-cache, private
-Date: Sun, 06 Dec 2026 04:16:28 GMT
-Content-Type: application/json
-Access-Control-Allow-Origin: *
-
-{"status":"ok"}
-```
-
-La respuesta regresó porque el contenedor conserva su sistema de archivos escribible y su configuración de ejecución entre `stop` y `start`. La imagen, en cambio, es inmutable: no guarda el estado de ejecución, los procesos ni los cambios hechos en la capa escribible de un contenedor. Un contenedor es una instancia ejecutable de la imagen; se puede detener, arrancar, reiniciar o eliminar sin modificar la imagen original.
-
-## 18. Variables de entorno y persistencia
-
-**Por qué no se meten en la imagen.** Una imagen se comparte y se puede inspeccionar con `docker history`, `docker inspect` o extrayendo sus capas. Si se copiara `.env` dentro, la `APP_KEY`, contraseñas de base de datos o tokens quedarían grabados en una capa y podrían filtrarse. Por eso el Dockerfile no copia `.env`, `.dockerignore` lo excluye y las variables se pasan en tiempo de ejecución.
-
-**Por qué se usa `--env-file`.** `docker run --env-file .env.docker` inyecta las variables en el proceso del contenedor sin modificar la imagen. El mismo artefacto `is803-api:v1` se puede ejecutar en desarrollo, laboratorio o producción cambiando únicamente el archivo de entorno. La clave real generada con `php artisan key:generate --env=docker` vive solo en `.env.docker`, que está ignorado por Git.
-
-**Qué pasa con la base de datos y los logs si se elimina el contenedor.** La base SQLite (`database/database.sqlite`) y las sesiones o caché de archivos se escriben en la capa escribible del contenedor y se pierden al ejecutar `docker rm`. Con `LOG_CHANNEL=stderr`, valor de `.env.docker.example` y canal definido en `config/logging.php` con `php://stderr`, Laravel no escribe `storage/logs/laravel.log`: envía sus logs a la salida de error del contenedor. El servidor embebido también escribe sus trazas de acceso en esa salida. Docker las captura con su driver de logs y se consultan con `docker logs api-a` o `docker logs -f api-a`; sobreviven a `stop`/`start`, pero con el driver `json-file` por defecto se eliminan al hacer `docker rm`. La imagen no contiene esos datos y no se entera de los cambios. En esta práctica no se montaron volúmenes porque el objetivo era demostrar el ciclo de vida y el aislamiento, y `/api/health` no depende de datos persistentes.
-
-Para ver los logs del contenedor:
+Para borrar también los datos de PostgreSQL:
 
 ```bash
-docker logs api-a
-docker logs -f api-a
-docker logs --tail 100 api-a
+docker compose -f infra/docker-compose.yml down -v
 ```
 
-No se escribe en `storage/logs` mientras se mantenga `LOG_CHANNEL=stderr`. Para conservar logs en archivo habría que cambiar a un canal `single` o `daily`, montar `storage/logs` y asumir esa configuración; no se hizo porque la plantilla y el canal `stderr` del repositorio ya coinciden.
+## 7. Comprobaciones manuales
 
-**Volúmenes que harían falta en un caso real.** Para conservar datos habría que montar, como mínimo:
+Todas las comprobaciones se hacen con Docker, NGINX y `curl`. Los comandos y las salidas completas están en `docs/EVIDENCIAS_PRUEBAS_MANUALES.md`.
 
-| Dato | Volumen sugerido | Motivo |
-|---|---|---|
-| Base SQLite | `-v api-db:/app/database` | Conservar `database.sqlite` al recrear el contenedor. |
-| Logs | Driver de logs de Docker (por ejemplo, `journald`, `syslog` o `fluentd`) | Con `LOG_CHANNEL=stderr` no se escribe en `storage/logs`; para persistirlos tras `docker rm` se usa un driver externo. Montar `storage/logs` solo tendría sentido si se cambia a un canal de archivo. |
-| Archivos subidos | `-v api-storage:/app/storage/app` | Persistir archivos de la aplicación. |
-| Sesiones/caché de archivos | `-v api-framework:/app/storage/framework` | Mantener sesiones y caché si se usan drivers de archivo. |
+### 7.1 Backend desde la red interna
 
-Si se usara PostgreSQL o MySQL externos, la persistencia correspondería al servidor de base de datos o a su propio volumen, no al contenedor de la API. Con `LOG_CHANNEL=stderr` los logs ya se envían a la salida del contenedor; para conservarlos más allá de `docker rm` se debe configurar un driver de logs externo o cambiar a un canal de archivo y montar `storage/logs`.
-
-## 19. Diagrama de la práctica
-
-```text
-Equipo anfitrión
-┌──────────────────────────────────────────────────────────────┐
-│  localhost:8000                  localhost:8001              │
-│       │                               │                      │
-│       ▼                               ▼                      │
-│  ┌─────────────┐                 ┌─────────────┐             │
-│  │  api-a      │                 │  api-b      │             │
-│  │ 172.17.0.2  │                 │ 172.17.0.3  │             │
-│  │ :8000       │                 │ :8000       │             │
-│  │ artisan     │                 │ artisan     │             │
-│  └──────┬──────┘                 └──────┬──────┘             │
-│         └──────────────┬────────────────┘                    │
-│                        ▼                                     │
-│              imagen inmutable is803-api:v1                    │
-│              (código + vendor, sin .env)                      │
-└──────────────────────────────────────────────────────────────┘
-```
-
-## 20. Decisiones técnicas y dificultades
-
-- **PHP 8.4 en lugar de 8.3.** La guía sugería `php:8.3-cli`, pero el lock resuelve `symfony/console v8.1.6`, que exige PHP `>= 8.4.1`. Se documentó el motivo y se usó `php:8.4-cli`.
-- **Dos extensiones de base de datos.** El `.env` local usa PostgreSQL y `.env.example` usa SQLite. Se instalaron `pdo_pgsql` y `pdo_sqlite` para cubrir ambos casos; el contenedor de laboratorio usa SQLite para no depender de un servidor externo.
-- **Composer dentro de la imagen.** Se ejecutó `composer install --no-dev --optimize-autoloader` en el build para que `vendor/` no dependa del anfitrión. Esto también permitió verificar que la imagen funciona sin el `vendor/` local.
-- **Sin secretos en la imagen.** `.env` y `.env.*` están en `.dockerignore`; la plantilla `.env.docker.example` no contiene valores reales. La comprobación con `ls` y `find` confirmó la ausencia de `.env` y `.env.docker`.
-- **Sin volúmenes en esta práctica.** Se explicó qué se perdería y qué volúmenes harían falta, pero no se montaron porque `/api/health` no usa base de datos y los logs se consultan con `docker logs`; el objetivo era el aislamiento.
-- **Sin pruebas automatizadas.** La práctica se verificó manualmente con `curl` y comandos de Docker, como pedía el enunciado.
-- **Repositorio sin Git inicial.** La carpeta no tenía `.git`; se inicializó un repositorio local en la rama `practica-4.1` con un commit de línea base para poder trabajar de forma ordenada. No se modificó código existente salvo la ruta `/api/health` y los archivos de la práctica.
-- **Dificultad de la clave.** `php artisan key:generate --env=docker` se ejecutó sobre `.env.docker` y se comprobó que `.env` local no cambiara; la clave no se mostró en ningún momento.
-- **Alcance de laboratorio.** La imagen corre como `root` y usa `artisan serve`. Para producción se recomienda un usuario no privilegiado, PHP-FPM detrás de Nginx o FrankenPHP, OPcache y un `HEALTHCHECK`; nada de eso era necesario para demostrar el aislamiento pedido.
-
-## 21. Limpieza y estado final
-
-No se eliminaron imágenes ni contenedores. Al terminar, `api-a` queda en ejecución y `api-b` también quedó arrancado después de la prueba de reinicio. El estado final se obtiene con:
+Antes de configurar el proxy se comprobó que el backend responde desde otro contenedor de la misma red:
 
 ```bash
-docker ps --filter name=api- --format 'table {{.Names}}\t{{.ID}}\t{{.Image}}\t{{.Status}}\t{{.Ports}}'
+docker compose -f infra/docker-compose.yml exec archivos \
+  wget -qO- http://backend:8000/api/health
 ```
 
-Las evidencias completas de los comandos y las salidas están en `docs/EVIDENCIAS_PRUEBAS_MANUALES.md`. Para una limpieza manual posterior, los comandos serían:
+Resultado: `{"status":"ok"}`.
+
+También se comprobó la conexión a PostgreSQL desde el backend:
 
 ```bash
-docker stop api-a api-b
-docker rm api-a api-b
-docker rmi is803-api:v1
+docker compose -f infra/docker-compose.yml exec backend php artisan db:show
 ```
 
-No se ejecutaron para conservar las evidencias y dejar `api-a` en ejecución.
+La salida confirmó PostgreSQL 16, base `laravel`, host `postgres`, puerto `5432`.
 
-## 22. Correspondencia con la guía y el enunciado
+### 7.2 Validación de NGINX
+
+```bash
+docker compose -f infra/docker-compose.yml exec proxy nginx -t
+```
+
+Resultado: `syntax is ok` y `test is successful`.
+
+### 7.3 Recarga y acceso por el proxy
+
+```bash
+docker compose -f infra/docker-compose.yml exec proxy nginx -s reload
+curl -i http://localhost:18080/api/health
+```
+
+Resultado: `HTTP/1.1 200 OK` y cuerpo `{"status":"ok"}`.
+
+### 7.4 Acceso permitido y accesos restringidos
+
+```bash
+# Permitido: el proxy entrega la API.
+curl -i http://localhost:18080/api/health
+
+# Restringido: el backend no está publicado en 8000.
+curl -i --connect-timeout 3 http://127.0.0.1:8000/api/health
+
+# Restringido: el puerto de PostgreSQL no está publicado.
+# Se usa un cliente curl en la red edge porque el anfitrión tiene su propio
+# PostgreSQL escuchando en 127.0.0.1:5432, ajeno a esta práctica.
+docker run --rm --network is803-4-3_edge \
+  --add-host host.docker.internal:host-gateway \
+  curlimages/curl:8.10.1 -v --connect-timeout 3 \
+  telnet://host.docker.internal:5432
+
+# Puertos publicados por el compose.
+docker compose -f infra/docker-compose.yml ps
+```
+
+La consulta directa a `127.0.0.1:8000` falla con código 7. La consulta al puerto `5432` desde el cliente auxiliar falla con `Connection refused`. El `docker compose ps` muestra que solo el proxy tiene un mapeo de puertos.
+
+### 7.5 Caso de fallo controlado
+
+```bash
+docker compose -f infra/docker-compose.yml stop backend
+curl -i http://localhost:18080/api/health
+
+docker compose -f infra/docker-compose.yml start backend
+sleep 3
+curl -i http://localhost:18080/api/health
+```
+
+Con el backend detenido, NGINX respondió `HTTP/1.1 504 Gateway Time-out`. Al levantarlo de nuevo, la respuesta volvió a `HTTP/1.1 200 OK` con `{"status":"ok"}`.
+
+## 8. Decisiones técnicas
+
+- **Solo el proxy se publica.** Es el único punto de entrada y reduce la superficie expuesta. Backend, PostgreSQL y archivos quedan en la red interna.
+- **Dos redes.** `interna` aísla los servicios de datos; `edge` permite que el proxy reciba tráfico del anfitrión. El proxy es el único servicio conectado a ambas.
+- **Cliente en el anfitrión.** Es la forma más clara de probar `localhost` y los puertos publicados. Para la prueba del puerto de PostgreSQL se usó un contenedor `curlimages/curl` en `edge`, porque el anfitrión ya tiene un PostgreSQL local en `127.0.0.1:5432` que daría un falso positivo.
+- **Backend reutilizado.** Se usa el `Dockerfile` de la práctica anterior, que ya instala `pdo_pgsql`, Composer y el servidor de laboratorio. No se duplicó una imagen distinta.
+- **PostgreSQL con volumen.** `postgres_data` evita perder la base al recrear el contenedor. No se publica el puerto.
+- **Servidor de archivos interno.** NGINX sirve `infra/files/` y se resuelve como `archivos:80`; no tiene puerto en el anfitrión.
+- **Puerto del proxy.** Se mantiene `listen 8080` dentro del contenedor y se publica en `18080` por el conflicto del entorno. Es el único cambio respecto al puerto pedido y está aislado en `PROXY_PORT`.
+- **Health estático.** `/api/health` no depende de PostgreSQL para responder; esto permite distinguir la disponibilidad del proceso HTTP de la disponibilidad de la base. La conexión a la base se verificó con `db:show`.
+
+## 9. Dependencia crítica
+
+La dependencia crítica de `/api/` es el **backend**. Si el contenedor `backend` se detiene, el proxy sigue en ejecución pero no puede completar la petición: en la prueba se observó `504 Gateway Time-out`. Al reiniciar el backend, el servicio volvió a responder sin reiniciar el proxy.
+
+PostgreSQL es una dependencia crítica para las rutas que usan la base de datos, pero no para `/api/health`, que es estático. Si PostgreSQL cae, el health puede seguir en 200 y las operaciones de datos fallarían. El servidor de archivos es independiente del backend y del proxy para la ruta `/api/`.
+
+## 10. Dificultades encontradas
+
+- El puerto `8080` del anfitrión estaba ocupado por un contenedor ajeno. Se resolvió publicando el proxy en `18080` sin detener ese contenedor; NGINX conserva `listen 8080` dentro de la red.
+- El anfitrión tiene un PostgreSQL local escuchando en `127.0.0.1:5432`. Una prueba con `curl` a `localhost:5432` daría un falso positivo, así que la restricción se comprobó con `docker inspect` y con un cliente `curlimages/curl` en la red `edge` contra el gateway del anfitrión.
+- Al detener el backend, NGINX devolvió `504 Gateway Time-out` en lugar del `502` del ejemplo de la guía. Se documenta la salida real observada; sigue siendo un fallo de gateway y demuestra la dependencia.
+- El backend se construye con contexto en la raíz del repositorio; se añadió `infra/` a `.dockerignore` para no copiar el compose ni los archivos de ejemplo dentro de la imagen.
+- NGINX resuelve `backend` al cargar la configuración. Detener y arrancar el mismo contenedor conserva la IP; si el contenedor se recrea, hay que recargar o reiniciar el proxy para que resuelva el nombre de nuevo.
+
+## 11. Correspondencia con la guía y el enunciado
 
 | Requisito | Dónde se cumple |
 |---|---|
-| Backend funciona fuera del contenedor | Sección 4 y evidencias, fase 1. |
-| `GET /api/health` devuelve `{"status":"ok"}` | `routes/api.php`, sección 4. |
-| Imagen base y justificación | Sección 5. |
-| Extensiones necesarias y Composer | Secciones 5 y 7. |
-| `WORKDIR /app`, copia del código y `composer install` dentro de la imagen | Dockerfile y sección 7. |
-| `EXPOSE 8000` y `CMD` de laboratorio | Sección 8. |
-| Variables y secretos fuera de la imagen | Secciones 9 y 12. |
-| `.dockerignore` justificado | Sección 10. |
-| `.env.docker.example` y `.gitignore` | Sección 9. |
-| Build y `docker images` | Sección 11. |
-| Verificación de ausencia de `.env` | Sección 12. |
-| Dos contenedores con puertos distintos | Sección 13. |
-| Health en ambos puertos antes de detener | Sección 14. |
-| Distinción de instancias sin cambiar el JSON | Sección 15. |
-| Detener una instancia y comprobar la otra | Sección 16. |
-| Reiniciar y comprobar que responde | Sección 17. |
-| Variables, persistencia y volúmenes | Sección 18. |
-| Limpieza documentada y `api-a` en ejecución | Sección 21. |
-| Evidencias manuales con comandos y salidas | `docs/EVIDENCIAS_PRUEBAS_MANUALES.md`. |
-| Informe con nombre, Dockerfile, comandos, respuestas y explicación | Este documento. |
+| Cinco componentes diferenciados | Diagrama y tabla de la sección 2 y 3. |
+| Cliente documentado | Sección 3: equipo anfitrión con `curl`; cliente auxiliar para la prueba de red. |
+| Proxy NGINX único publicado | Sección 3 y 4; `docker compose ps` en evidencias. |
+| Backend Laravel en red interna | Sección 3 y 7.1; sin `ports` en el compose. |
+| PostgreSQL en red interna | Secciones 3 y 7.1; `db:show` en evidencias. |
+| Servidor de archivos en red interna | Sección 3; prueba desde `proxy` y `backend`. |
+| Configuración del proxy | Sección 4; `infra/nginx/proxy.conf`. |
+| Validación con `nginx -t` | Sección 7.2 y evidencias. |
+| Recarga de NGINX | Sección 7.3 y evidencias. |
+| `/api/health` por el proxy | Sección 7.3; HTTP 200 y cuerpo exacto. |
+| Acceso permitido al backend | Sección 7.4; 200 por el proxy. |
+| Puerto de PostgreSQL restringido | Sección 7.4; sin mapeo y `Connection refused` desde el cliente auxiliar. |
+| Backend no accesible directo | Sección 7.4; código 7 en `127.0.0.1:8000`. |
+| Puertos publicados en `compose ps` | Sección 7.4 y evidencias. |
+| Caso de fallo controlado | Sección 7.5 y evidencias. |
+| Variables sin secretos | Sección 5; plantilla ficticia y `.env` ignorado. |
+| Diagrama en Mermaid | Sección 2. |
+| Dependencia crítica explicada | Sección 9. |
+| Sin pruebas automatizadas ni scripts | Solo comandos manuales en la documentación. |
 
-## 23. Contribución individual
+## 12. Contribución individual
 
-La práctica fue realizada de forma individual por **Bryan Arteaga**. Todas las actividades —verificación local, diseño del Dockerfile, construcción de la imagen, ejecución de los dos contenedores, pruebas de salud, detención y reinicio, y documentación— corresponden a su trabajo.
+La práctica fue realizada de forma individual por **Bryan Arteaga**. El trabajo incluyó el diseño de la arquitectura, la creación del compose y la configuración de NGINX, la construcción del backend, la ejecución de las comprobaciones manuales y la documentación de resultados.
 
-El repositorio quedó en la rama `practica-4.1`. Este entorno no tenía un remoto configurado; la URL del repositorio se debe agregar al publicarlo.
+El repositorio quedó en la rama `practica-infra-proxy`. La documentación no contiene contraseñas, `APP_KEY` ni el archivo `infra/.env`.

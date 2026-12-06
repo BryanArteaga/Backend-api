@@ -4,6 +4,7 @@
 .env.backup
 .env.production
 .env.docker
+infra/.env
 .phpactor.json
 .phpunit.result.cache
 /.codex
