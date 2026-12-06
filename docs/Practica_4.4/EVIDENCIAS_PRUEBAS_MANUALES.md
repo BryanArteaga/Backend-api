@@ -1,14 +1,14 @@
-# Evidencias manuales — Práctica 4.4 IS-803
+# Evidencias de pruebas manuales — Práctica 4.4 IS-803
 
-Este archivo reúne los comandos exactos y las salidas observadas durante la práctica 4.4. No se generaron capturas de pantalla, PDF ni imágenes. Donde la guía pide una captura se deja una marca `[CAPTURA: ...]`.
+Este archivo reúne los comandos exactos y las salidas observadas durante la práctica 4.4. No se generaron capturas de pantalla, archivos PDF ni imágenes. Donde corresponde una captura se deja una marca `[CAPTURA: ...]`.
+
+El informe de la práctica está en [`README.md`](README.md).
 
 Todos los comandos se ejecutan desde la raíz del repositorio:
 
 ```bash
 cd "$(git rev-parse --show-toplevel)"
 ```
-
-La documentación principal está en [`docs/PRACTICA_4_4.md`](PRACTICA_4_4.md) y el informe breve en [`docs/INFORME_4_4.md`](INFORME_4_4.md).
 
 ## 0. Entorno
 
@@ -59,7 +59,7 @@ practica-4-4
 $ docker compose -f infra/docker-compose.4.4.yml --env-file infra/.env config --quiet
 ```
 
-El comando no imprime nada cuando la configuración es válida. No se muestra la salida completa de `config` porque contiene los valores reales de `APP_KEY` y `POSTGRES_PASSWORD`.
+El comando no imprime nada cuando la configuración es válida. No se muestra la salida completa de `config` porque contiene los valores de `<APP_KEY>` y `<POSTGRES_PASSWORD>`.
 
 El PostgreSQL de 4.3 ya estaba levantado. Se detuvieron el proxy, el backend y el servidor de archivos de 4.3 para liberar el `18080`, sin detener la base:
 
@@ -327,7 +327,7 @@ ID=f4-lb-9 {"status":"ok","instance_id":"api-1"}code=200 time=0.005975
 ID=f4-lb-10 {"status":"ok","instance_id":"api-2"}code=200 time=0.005973
 ```
 
-Reparto: seis a `api-1` y cuatro a `api-2`. La secuencia no es una alternancia estricta. La explicación está en la sección 5.4 de la documentación principal.
+Reparto: seis a `api-1` y cuatro a `api-2`. La secuencia no es una alternancia estricta.
 
 [CAPTURA: diez respuestas con `instance_id` alternando entre api-1 y api-2]
 
@@ -559,14 +559,12 @@ $ echo $?
 ## 7. Secretos y limpieza
 
 - `infra/.env` está en `.gitignore` y no se versiona.
-- La documentación usa `<APP_KEY>`, `<POSTGRES_PASSWORD>` y variables de compose, no valores reales.
-- La validación del compose se hizo con `--quiet`; la salida completa de `config` no se incluye porque contiene secretos
-- No se agregaron capturas, PDF, Word ni imágenes.
+- La documentación usa `<APP_KEY>` y `<POSTGRES_PASSWORD>` como marcadores, no valores reales.
+- La validación del compose se hizo con `--quiet`; la salida completa de `config` no se incluye porque contiene secretos.
+- No se agregaron capturas, archivos PDF, Word ni imágenes.
 - No se agregaron pruebas automatizadas ni scripts de prueba.
 
 ## 8. Reproducibilidad
-
-Los comandos completos para levantar el entorno, probar los estados de PostgreSQL y probar el failover están en la sección 6 de [`docs/PRACTICA_4_4.md`](PRACTICA_4_4.md).
 
 El orden mínimo es:
 
@@ -576,5 +574,7 @@ El orden mínimo es:
 4. Validar NGINX con `nginx -t`.
 5. Ejecutar las llamadas manuales y revisar los logs con `docker compose logs`.
 6. Restaurar los servicios detenidos al terminar.
+
+Los comandos completos para levantar el entorno y probar el failover están en el informe [`README.md`](README.md).
 
 [CAPTURA: estado final con las dos instancias sanas, el proxy en 18080 y PostgreSQL de 4.3 sano]

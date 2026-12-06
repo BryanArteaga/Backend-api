@@ -8,8 +8,6 @@
 - **Repositorio:** `Backend-api`
 - **Rama:** `practica-infra-proxy`
 
-> **Práctica vigente (4.4).** Este documento describe la práctica 4.3. La práctica 4.4, que integra las guías de los grupos 06 y 07, está en [`PRACTICA_4_4.md`](PRACTICA_4_4.md), con el informe breve en [`INFORME_4_4.md`](INFORME_4_4.md) y las evidencias en [`EVIDENCIAS_4_4.md`](EVIDENCIAS_4_4.md).
-
 ## 1. Descripción
 
 La práctica monta un entorno de cinco componentes con Docker Compose: un cliente, un proxy inverso NGINX, la API Laravel, PostgreSQL y un servidor de archivos. El proxy es el único servicio publicado al equipo anfitrión; el backend, la base de datos y los archivos quedan en una red interna de Compose y se resuelven por nombre de servicio.
