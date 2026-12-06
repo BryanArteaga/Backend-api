@@ -1,0 +1,41 @@
+# Archivos de entorno y secretos: nunca deben entrar al contexto de build ni
+# a la imagen. Las variables se pasan al contenedor con --env-file.
+.env
+.env.*
+
+# Metadatos de Git: no se necesitan para ejecutar la aplicación.
+.git
+.gitignore
+.gitattributes
+
+# Dependencias de la máquina anfitriona: se reconstruyen dentro de la imagen.
+vendor
+node_modules
+
+# Artefactos de desarrollo y compilación que no se usan en el contenedor.
+tests
+phpunit.xml
+docs
+README.md
+.editorconfig
+.npmrc
+public/build
+public/hot
+
+# Logs y bases de datos locales: son datos de ejecución, no código.
+storage/logs/*
+database/*.sqlite
+bootstrap/cache/*.php
+
+# Archivos que podrían contener credenciales o claves privadas.
+auth.json
+*.pem
+*.key
+*.p12
+*.pfx
+id_rsa*
+credentials*
+secrets*
+.aws
+.ssh
+.docker
